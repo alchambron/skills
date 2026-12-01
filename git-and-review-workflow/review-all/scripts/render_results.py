@@ -520,16 +520,16 @@ def render_markdown(data, output_dir):
         lines.append(f"- PR: [{key}]({pr['url']})")
         review_url = pub.get("review_url")
         reused_threads = pub.get("reused_threads") or []
+        pub_status = pub.get("display_status", pub.get("status", "pending"))
+        pub_reason = pub.get("reason")
+        reason_suffix = f" — {md_cell(pub_reason)}" if pub_reason else ""
         if review_url:
-            lines.append(f"- GitHub review: [{review_url}]({review_url}) (`{pub.get('display_status', pub.get('status'))}`)")
+            lines.append(f"- GitHub review: [{review_url}]({review_url}) (`{pub_status}`){reason_suffix}")
         elif reused_threads:
             joined = ", ".join(f"[thread {i}]({u})" for i, u in enumerate(reused_threads, 1))
-            lines.append(f"- GitHub review threads ({pub.get('display_status', pub.get('status'))}): {joined}")
+            lines.append(f"- GitHub review threads (`{pub_status}`): {joined}{reason_suffix}")
         else:
-            pub_status = pub.get("display_status", pub.get("status", "pending"))
-            pub_reason = pub.get("reason")
-            pub_detail = f"`{pub_status}` — {md_cell(pub_reason)}" if pub_reason else f"`{pub_status}`"
-            lines.append(f"- GitHub review: none ({pub_detail})")
+            lines.append(f"- GitHub review: none (`{pub_status}`{reason_suffix})")
         lines.append(f"- HTML report: [scenario-guide.html]({guide_path}) · [inline-report.html]({inline_path})")
         lines.append(f"- Markdown summary: [summary.md]({summary_path})")
 

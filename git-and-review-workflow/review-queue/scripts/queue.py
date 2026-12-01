@@ -31,6 +31,7 @@ DEFAULT_CHECKOUTS = {
 SKIP_LIMIT = 200
 DEFAULT_MAX_CHANGES_REQUESTED_ROUNDS = 2
 MAX_REVIEW_PAGES = 100
+REVIEW_ID_RE = re.compile(r'#pullrequestreview-([0-9]+)\Z', re.IGNORECASE)
 
 
 def resolve_max_rounds(value=None):
@@ -89,8 +90,28 @@ def fetch_pr_reviews(api, repository, number):
     raise ValueError('GitHub PR reviews pagination exceeded 100 pages')
 
 
+def _review_id_from_url(url):
+    if not isinstance(url, str):
+        return None
+    match = REVIEW_ID_RE.search(url.strip())
+    return int(match.group(1)) if match else None
+
+
+def _normalize_review_url(url):
+    if not isinstance(url, str) or not url.strip():
+        return ''
+    text = url.strip()
+    parsed = urlparse(text)
+    if not parsed.scheme or not parsed.netloc:
+        return text.casefold()
+    path = parsed.path.rstrip('/')
+    fragment = parsed.fragment.casefold()
+    base = f'{parsed.scheme.casefold()}://{parsed.netloc.casefold()}{path.casefold()}'
+    return f'{base}#{fragment}' if fragment else base
+
+
 def count_changes_requested_rounds(github_reviews, state, key, login=LOGIN):
-    """Count CHANGES_REQUESTED rounds by login across GitHub review history and durable queue state."""
+    """Count CHANGES_REQUESTED and escalated review rounds by login across GitHub and durable queue state."""
     reviewer = (login or LOGIN).casefold()
     own_reviews = [
         item for item in (github_reviews or [])
@@ -129,12 +150,22 @@ def count_changes_requested_rounds(github_reviews, state, key, login=LOGIN):
         and isinstance(job.get('result'), dict)
         and job['result'].get('status') == 'completed'
         and job['result'].get('verdict') == 'issues'
-        and job['result'].get('publication') == 'verified'
+        and (
+            job['result'].get('publication') == 'verified'
+            or (job['result'].get('publication') == 'not_requested' and bool(job['result'].get('ping_alexis')))
+        )
     ]
     local_jobs.sort(key=lambda job: str(job.get('finished_at') or job.get('started_at') or ''))
 
+    seen_ids = set()
+    for r in github_rounds:
+        if isinstance(r.get('id'), int) and not isinstance(r.get('id'), bool):
+            seen_ids.add(r['id'])
+        rid = _review_id_from_url(r.get('review_url'))
+        if rid is not None:
+            seen_ids.add(rid)
     seen_urls = {
-        str(r['review_url']).strip().casefold()
+        _normalize_review_url(r['review_url'])
         for r in github_rounds if r.get('review_url')
     }
     unmatched_gh_commits = [
@@ -150,20 +181,34 @@ def count_changes_requested_rounds(github_reviews, state, key, login=LOGIN):
             continue
         local_matching_count += 1
         result = job['result']
+        if result.get('publication') == 'not_requested':
+            local_extra_rounds.append({
+                'source': 'queue_escalation',
+                'id': None,
+                'commit_id': (job.get('pins') or {}).get('head'),
+                'submitted_at': finished_at,
+                'review_url': None,
+                'summary': _summarize_body(result.get('reason')),
+            })
+            continue
         url = str(result.get('review_url') or '').strip()
+        rid = _review_id_from_url(url)
+        norm_url = _normalize_review_url(url)
         head = str((job.get('pins') or {}).get('head') or '').casefold()
-        if url and url.casefold() in seen_urls:
+        if (rid is not None and rid in seen_ids) or (norm_url and norm_url in seen_urls):
             if head and head in unmatched_gh_commits:
                 unmatched_gh_commits.remove(head)
             continue
-        if not url and head and head in unmatched_gh_commits:
+        if rid is None and head and head in unmatched_gh_commits:
             unmatched_gh_commits.remove(head)
             continue
-        if url:
-            seen_urls.add(url.casefold())
+        if rid is not None:
+            seen_ids.add(rid)
+        if norm_url:
+            seen_urls.add(norm_url)
         local_extra_rounds.append({
             'source': 'queue_state',
-            'id': None,
+            'id': rid,
             'commit_id': (job.get('pins') or {}).get('head'),
             'submitted_at': finished_at,
             'review_url': url or None,
@@ -206,7 +251,7 @@ def format_round_cap_escalation(item, round_info, cap):
     )
     ping = (
         f"{item['url']} review-queue paused automated reviews after {count}/{cap} CHANGES_REQUESTED "
-        f"rounds ({brief}); Alexis needs to review directly to converge or redirect."
+        f"rounds ({brief}); review directly, approve to reset, or re-plan with a higher --max-rounds."
     )
     payload = {
         'count': count,
@@ -482,7 +527,6 @@ def migrate_state(raw_state):
         state['jobs'].items(),
         key=lambda pair: (pair[1].get('finished_at') or pair[1].get('started_at') or '', pair[0]),
     )
-    cr_counts = {}
     for token, job in ordered_jobs:
         key = job.get('pr_key')
         if not key:
@@ -504,9 +548,6 @@ def migrate_state(raw_state):
             entry['last_publication'] = result.get('publication')
             entry['last_live'] = result.get('live')
             entry['last_html_path'] = result.get('html_path')
-            if (result.get('status') == 'completed' and result.get('verdict') == 'issues'
-                    and result.get('publication') == 'verified'):
-                cr_counts[key] = cr_counts.get(key, 0) + 1
             if result.get('status') == 'completed' and result.get('ping') and job.get('pins'):
                 if not (job.get('kind') == 'rerequested' and result.get('publication') == 'reused'
                         and not result.get('ping_alexis')):
@@ -514,7 +555,6 @@ def migrate_state(raw_state):
                     entry['pinged_at'] = result.get('pinged_at') or job.get('finished_at')
                     entry['last_ping'] = result['ping']
                     entry['pinged_token'] = token
-        entry['changes_requested_rounds'] = cr_counts.get(key, 0)
     state['prs'] = migrated_prs
     state['version'] = 2
     return state
@@ -859,7 +899,7 @@ def plan_reviews(api, history, prior, state, number=None, repository=None, check
             github_reviews = fetch_pr_reviews(api, repo, pr_number)
         except Exception as exc:
             warnings.append(f'{key}: failed to fetch PR review history: {exc}')
-            skipped.append({**item, **revision, 'reason': f'failed to fetch PR review history: {exc}'})
+            skipped.append({**item, **revision, 'reason': 'failed to fetch PR review history'})
             continue
         round_info = count_changes_requested_rounds(github_reviews, state, key)
         if round_info['count'] >= cap:
@@ -913,23 +953,26 @@ def recheck(api, repository, number, expected, state=None, max_rounds=None, chec
     if check_cap:
         cap = resolve_max_rounds(max_rounds)
         key = pr_key(repo, number)
-        round_info = count_changes_requested_rounds(fetch_pr_reviews(api, repo, number), state or {}, key)
+        github_reviews = fetch_pr_reviews(api, repo, number)
+        round_info = count_changes_requested_rounds(github_reviews, state or {}, key)
         if round_info['count'] >= cap:
             raise ValueError(
                 f'automated review round cap reached ({round_info["count"]}/{cap} CHANGES_REQUESTED '
                 f'reviews by {LOGIN}); escalate to Alexis instead of publishing another automated review'
             )
+        return github_reviews
+    return None
 
 
-def claim(root, slots, state, selection, run_dir, thread, max_rounds=None):
+def claim(root, slots, state, selection, run_dir, thread, max_rounds=None, github_reviews=None):
     repo = normalize_repo(selection['repository'])
     number = int(selection['number'])
     key = pr_key(repo, number)
     cap = resolve_max_rounds(max_rounds)
-    local_rounds = count_changes_requested_rounds([], state, key)
-    if local_rounds['count'] >= cap:
+    round_info = count_changes_requested_rounds(github_reviews, state, key)
+    if round_info['count'] >= cap:
         raise ValueError(
-            f'automated review round cap reached ({local_rounds["count"]}/{cap} CHANGES_REQUESTED '
+            f'automated review round cap reached ({round_info["count"]}/{cap} CHANGES_REQUESTED '
             f'reviews by {LOGIN}); escalate to Alexis instead of dispatching another automated review'
         )
     run_dir = str(run_dir.resolve())
@@ -952,7 +995,7 @@ def claim(root, slots, state, selection, run_dir, thread, max_rounds=None):
         'pins': {k: selection[k] for k in ('head', 'base')},
         'kind': selection.get('kind'),
         'basis_mode': (selection.get('basis') or {}).get('mode'),
-        'prior_changes_requested_rounds': (selection.get('review_rounds') or {}).get('count', local_rounds['count']),
+        'prior_changes_requested_rounds': (selection.get('review_rounds') or {}).get('count', round_info['count']),
         'checkout': selection.get('checkout'),
         'run_dir': run_dir,
         'thread': thread,
@@ -1320,13 +1363,16 @@ def main(argv=None):
             repository = selection['repository']
             with slots.locked(root):
                 pre_state = read_state(root)
-            recheck(
+            github_reviews = recheck(
                 api, repository, number, {key: selection[key] for key in ('head', 'base')},
                 state=pre_state, max_rounds=args.max_rounds, check_cap=True,
             )
             with slots.locked(root):
                 state = read_state(root)
-                token = claim(root, slots, state, selection, args.run_dir, args.thread, max_rounds=args.max_rounds)
+                token = claim(
+                    root, slots, state, selection, args.run_dir, args.thread,
+                    max_rounds=args.max_rounds, github_reviews=github_reviews,
+                )
                 save_state(root, state)
             print(json.dumps({'token': token, 'repository': repository, 'pr_key': pr_key(repository, number)}))
             return 0

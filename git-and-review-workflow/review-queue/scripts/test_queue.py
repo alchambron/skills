@@ -805,14 +805,16 @@ class QueueTests(unittest.TestCase):
         url1 = f'https://github.com/{JOULE}/pull/1845#pullrequestreview-101'
         url2 = f'https://github.com/{JOULE}/pull/1845#pullrequestreview-102'
 
-        # 1 verified REQUEST_CHANGES in queue state + same review URL on GitHub must NOT double-count.
+        # 1 verified REQUEST_CHANGES in queue state with trailing slash / host casing variation
+        # + same review ID on GitHub must NOT double-count.
+        url1_variant = f'https://GitHub.com/{JOULE}/pull/1845/#pullrequestreview-101'
         queue.save_state(self.state, {'version': 2, 'jobs': {
             'tok-1': {
                 'repository': JOULE, 'number': 1845, 'pr_key': f'{JOULE}#1845', 'status': 'finished',
                 'pins': {'head': '1' * 40, 'base': BASE}, 'run_dir': '/r1', 'thread': 't1', 'phase': 'static',
                 'finished_at': '2026-11-23T10:00:00+00:00',
                 'result': {'status': 'completed', 'verdict': 'issues', 'publication': 'verified',
-                           'review_url': url1, 'html_path': '/r1/report/scenario-guide.html',
+                           'review_url': url1_variant, 'html_path': '/r1/report/scenario-guide.html',
                            'ping': f'{JOULE}#1845 changes requested, see report'},
             },
         }})
@@ -835,12 +837,31 @@ class QueueTests(unittest.TestCase):
                        'ping': f'{JOULE}#1845 changes requested, see report'},
         }
         queue.save_state(self.state, state)
-        self.assertEqual(2, queue.read_state(self.state)['prs'][f'{JOULE}#1845']['changes_requested_rounds'])
         self.api.set_reviews(1845, [])
         capped = self.plan('--repo', JOULE, '--number', '1845')
         self.assertEqual([], capped['selected'])
         self.assertEqual('needs_attention', capped['skipped'][0]['status'])
         self.assertEqual(2, capped['skipped'][0]['review_rounds']['count'])
+
+        # P1 regression: after 2 durable local rounds, an APPROVED review by alchambron resets the cap
+        # for BOTH plan AND claim (claim must not re-count pre-approval local jobs).
+        self.api.set_reviews(1845, [
+            {'id': 101, 'user': {'login': 'alchambron'}, 'state': 'CHANGES_REQUESTED',
+             'commit_id': '1' * 40, 'submitted_at': '2026-11-23T10:00:00Z', 'html_url': url1, 'body': 'R1'},
+            {'id': 102, 'user': {'login': 'alchambron'}, 'state': 'CHANGES_REQUESTED',
+             'commit_id': '2' * 40, 'submitted_at': '2026-11-24T10:00:00Z', 'html_url': url2, 'body': 'R2'},
+            {'id': 103, 'user': {'login': 'alchambron'}, 'state': 'APPROVED',
+             'commit_id': '3' * 40, 'submitted_at': '2026-11-25T10:00:00Z', 'html_url': f'https://github.com/{JOULE}/pull/1845#pullrequestreview-103', 'body': 'LGTM'},
+        ])
+        after_approval = self.plan('--repo', JOULE, '--number', '1845')
+        self.assertEqual([f'{JOULE}#1845'], [row['key'] for row in after_approval['selected']])
+        self.assertEqual(0, after_approval['selected'][0]['review_rounds']['count'])
+        claimed = self.claim()
+        self.assertIn('token', claimed)
+        self.cli('finish', '--token', claimed['token'], '--status', 'failed', '--reason', 'reset test cleanup',
+                 '--cleanup-verified')
+        self.run = self.root / 'run-after-approval'
+        self.api.set_reviews(1845, [])
 
         # Explicit --max-rounds 3 allows Round 3; invalid --max-rounds 0 fails closed.
         allowed = self.plan('--repo', JOULE, '--number', '1845', '--max-rounds', '3')
@@ -874,12 +895,17 @@ class QueueTests(unittest.TestCase):
         blocked_guard = json.loads(self.cli('guard', '--token', token, expected=2))
         self.assertIn('automated review round cap reached', blocked_guard['reason'])
 
-        # Review-history fetch error fails closed during plan (PR is skipped, never selected).
+        # Review-history fetch error fails closed during plan with a stable deduplicated skip reason.
         self.api.add(pull(1846, repo=JOULE, head=HEAD))
-        self.api.review_errors[(JOULE, 1846)] = RuntimeError('GitHub 502')
+        self.api.review_errors[(JOULE, 1846)] = RuntimeError('GitHub 502 request-id-1')
         failed_plan = self.plan('--repo', JOULE, '--number', '1846')
         self.assertEqual([], failed_plan['selected'])
-        self.assertIn('failed to fetch PR review history', failed_plan['skipped'][0]['reason'])
+        self.assertEqual('failed to fetch PR review history', failed_plan['skipped'][0]['reason'])
+        self.assertTrue(any('GitHub 502 request-id-1' in w for w in failed_plan['warnings']))
+        self.api.review_errors[(JOULE, 1846)] = RuntimeError('GitHub 502 request-id-2')
+        self.plan('--repo', JOULE, '--number', '1846')
+        skips_1846 = [s for s in queue.read_state(self.state)['skips'] if s.get('pr_key') == f'{JOULE}#1846']
+        self.assertEqual(1, len(skips_1846))
 
     def test_unpublished_issues_escalation_requires_ping_alexis_and_emits_escalated_ping(self):
         self.api.prs = {}
@@ -924,6 +950,15 @@ class QueueTests(unittest.TestCase):
         ))
         self.assertEqual(f'{JOULE}#1845 review escalated, needs Alexis decision', finished['ping'])
         self.assertTrue(finished['ping_alexis'])
+
+        # P3 regression: unpublished escalation counts toward the round cap so a subsequent author push
+        # does not loop review -> escalate indefinitely.
+        self.api.prs[(JOULE, 1845)]['head']['sha'] = 'f' * 40
+        next_plan = self.plan('--repo', JOULE, '--number', '1845')
+        self.assertEqual([], next_plan['selected'])
+        self.assertEqual('needs_attention', next_plan['skipped'][0]['status'])
+        self.assertEqual(2, next_plan['skipped'][0]['review_rounds']['count'])
+        self.assertEqual('queue_escalation', next_plan['skipped'][0]['review_rounds']['rounds'][-1]['source'])
 
 
 if __name__ == '__main__':
