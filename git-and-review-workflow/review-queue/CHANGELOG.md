@@ -1,5 +1,13 @@
 # Changelog
 
+## 1.6.0
+
+- Added a structural automated review round cap (default `2` `CHANGES_REQUESTED` reviews by `alchambron`, configurable via `--max-rounds` / `$REVIEW_QUEUE_MAX_ROUNDS`), counted across paginated GitHub PR review history and durable `state.json` verified `REQUEST_CHANGES` jobs (deduplicated by review URL/commit and reset after any `APPROVED` review by `alchambron`).
+- Once a PR reaches the cap, `plan` stops auto-dispatching it and emits a `needs_attention` skip with `ping_alexis: true`, a concise round summary, and clickable prior-review links in `plan` stdout and the dated digest's **Needs attention** section. `claim`, `guard`, and `claim-live` enforce the same cap as defense-in-depth, and review-history fetch errors fail closed.
+- Selected PRs below the cap now include `review_rounds` metadata so `review-all` can apply follow-up convergence and scope discipline.
+- `finish --status completed` now also requires `--ping-alexis --reason "..."` when an issues verdict withholds publication (`publication: not_requested`, e.g., whack-a-mole or architectural loop escalation) and emits `owner/repo#N review escalated, needs Alexis decision` in the digest.
+- Updated `requirements.json` to require `review-all >= 1.5.0`.
+
 ## 1.5.0
 
 - Added the WebSynco React Native checkout to the built-in repository map.

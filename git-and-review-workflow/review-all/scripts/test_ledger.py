@@ -322,6 +322,23 @@ class LedgerTests(unittest.TestCase):
         self.assertEqual(summary["prs"][0]["scenarios"], {"pass": 1, "fail": 1})
         self.assertFalse(summary["prs"][0]["fresh"])
 
+    def test_init_and_summary_preserve_review_history_and_rounds(self):
+        snapshot = copy.deepcopy(self.data)
+        snapshot["prs"][0]["review_history"] = {
+            "prior_changes_requested_count": 2,
+            "prior_changes_requested_reviews": [{"id": 1}, {"id": 2}],
+            "unresolved_thread_count": 1,
+            "is_follow_up": True,
+        }
+        snapshot["prs"][0]["review_rounds"] = {"count": 1, "cap": 2, "cap_reached": False}
+        snapshot_path = self.root / "snapshot-history.json"
+        snapshot_path.write_text(json.dumps(snapshot))
+        target = self.root / "ledger-history.json"
+        initialized = initialize(snapshot_path, target)
+        self.assertEqual(initialized["prs"][0]["review_history"]["prior_changes_requested_count"], 2)
+        self.assertEqual(initialized["prs"][0]["review_rounds"]["cap"], 2)
+        summary = summarize_ledger(target)
+        self.assertEqual(summary["prs"][0]["prior_changes_requested"], 2)
 
 
 class CarryTests(unittest.TestCase):

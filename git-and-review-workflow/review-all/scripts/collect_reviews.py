@@ -2,6 +2,7 @@
 """Collect immutable review context using authenticated, read-only GitHub API calls."""
 
 import argparse
+import copy
 import datetime as dt
 import json
 import re
@@ -245,6 +246,43 @@ def candidate_identity(hit, host):
     return owner, repository, number
 
 
+def summarize_review_history(reviews, threads, login):
+    """Summarize prior CHANGES_REQUESTED rounds by login (since latest APPROVED, if any) and open threads."""
+    reviewer = (login or "").casefold()
+    own_reviews = [
+        item for item in (reviews or [])
+        if isinstance(item, dict)
+        and isinstance((item.get("user") or {}).get("login"), str)
+        and item["user"]["login"].casefold() == reviewer
+    ]
+    own_reviews.sort(key=lambda item: (str(item.get("submitted_at") or ""), int(item.get("id") or 0)))
+    last_approved_idx = -1
+    for idx, item in enumerate(own_reviews):
+        if item.get("state") == "APPROVED":
+            last_approved_idx = idx
+    prior = []
+    for item in own_reviews[last_approved_idx + 1:]:
+        if item.get("state") != "CHANGES_REQUESTED":
+            continue
+        prior.append({
+            "id": item.get("id"),
+            "commit_id": item.get("commit_id"),
+            "submitted_at": item.get("submitted_at"),
+            "html_url": item.get("html_url"),
+            "body": item.get("body") or "",
+        })
+    unresolved = sum(
+        1 for thread in (threads or [])
+        if isinstance(thread, dict) and not thread.get("isResolved")
+    )
+    return {
+        "prior_changes_requested_count": len(prior),
+        "prior_changes_requested_reviews": prior,
+        "unresolved_thread_count": unresolved,
+        "is_follow_up": bool(prior),
+    }
+
+
 def collect_pr(api, hit, login, output):
     owner, repository, number = candidate_identity(hit, api.host)
     endpoint = f"repos/{owner}/{repository}/pulls/{number}"
@@ -313,6 +351,7 @@ def collect_pr(api, hit, login, output):
         if not thread_ids.issubset(rest_ids):
             coverage["artifacts"]["review-threads"]["complete"] = False
             warnings.append("Thread metadata references comments absent from REST artifacts; refresh context before duplicate checks")
+        record["review_history"] = summarize_review_history(lists["reviews"], threads, login)
         final_pr = api.get(endpoint)
         save_json(directory / "pull-request-final.json", final_pr)
         if not isinstance(final_pr, dict) or any(not isinstance(final_pr.get(side), dict) for side in ["base", "head"]):
@@ -362,8 +401,12 @@ def collect(api, output, repositories=(), selection=None):
             raise CollectionError("Authenticated GitHub login unavailable")
         snapshot["login"] = login
         basis = {}
+        rounds_by_pr = {}
         if selection is not None:
             hits, basis = selection_hits(selection, api.host)
+            for item in selection.get("selected", []):
+                if isinstance(item, dict) and isinstance(item.get("review_rounds"), dict):
+                    rounds_by_pr[(item["repository"], int(item["number"]))] = copy.deepcopy(item["review_rounds"])
             search_complete = True
         else:
             hits, queries, search_complete = search_requests(api, login, repositories, output)
@@ -374,8 +417,11 @@ def collect(api, output, repositories=(), selection=None):
         for hit in hits:
             try:
                 record, included = collect_pr(api, hit, login, output)
-                if (record.get("repository"), record.get("number")) in basis:
-                    record["review_basis"] = basis[(record["repository"], record["number"])]
+                key = (record.get("repository"), record.get("number"))
+                if key in basis:
+                    record["review_basis"] = basis[key]
+                if key in rounds_by_pr:
+                    record["review_rounds"] = rounds_by_pr[key]
                 snapshot["prs" if included else "excluded"].append(record)
             except CollectionError as exc:
                 snapshot["prs"].append({"url": hit.get("html_url"), "title": hit.get("title"),
