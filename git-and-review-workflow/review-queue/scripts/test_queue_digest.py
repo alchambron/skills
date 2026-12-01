@@ -144,6 +144,54 @@ class QueueDigestTests(unittest.TestCase):
             self.assertNotIn('draft PR', banner)
             self.assertIn('draft PR', details)
 
+    def test_round_cap_attention_and_escalated_review_render_above_results(self):
+        url = f'https://github.com/{JOULE}/pull/1845'
+        r1 = f'{url}#pullrequestreview-101'
+        r2 = f'{url}#pullrequestreview-102'
+        cap_skip = {
+            'at': '2026-11-19T08:00:00+00:00',
+            'command': 'plan',
+            'repository': JOULE,
+            'number': 1845,
+            'pr_key': f'{JOULE}#1845',
+            'url': url,
+            'status': 'needs_attention',
+            'ping_alexis': True,
+            'reason': 'automated review round cap reached (2/2 CHANGES_REQUESTED reviews by alchambron)',
+            'ping': f'{url} review-queue paused automated reviews after 2/2 CHANGES_REQUESTED rounds (2026-11-18 @ 11111111, 2026-11-19 @ 22222222); Alexis needs to review directly.',
+            'review_rounds': {
+                'count': 2,
+                'cap': 2,
+                'cap_reached': True,
+                'rounds': [
+                    {'commit_id': '1' * 40, 'submitted_at': '2026-11-18T10:00:00Z', 'review_url': r1, 'summary': 'Fix formatter'},
+                    {'commit_id': '2' * 40, 'submitted_at': '2026-11-19T07:00:00Z', 'review_url': r2, 'summary': 'Float edge case'},
+                ],
+            },
+        }
+        state = {
+            'jobs': {
+                'esc': recorded(
+                    1846, '2026-11-19T08:05:00+00:00', verdict='issues', live='not_required',
+                    publication='not_requested', ping_alexis=True,
+                    reason='Whack-a-mole pattern; fix at formatter boundary',
+                ),
+            },
+            'skips': [cap_skip],
+        }
+        with TemporaryDirectory() as directory:
+            target = export(Path(directory), state, DAY)
+            data = json.loads(target.read_text())
+            self.assertEqual(data['reviews'][0]['ping'], f'{JOULE}#1846 review escalated, needs Alexis decision')
+            markdown = target.with_suffix('.md').read_text()
+            banner, _ = markdown.split('## Recorded results')
+            self.assertIn(f'{JOULE}#1846 review escalated, needs Alexis decision', banner)
+            self.assertIn('## Needs attention', banner)
+            self.assertIn(f'<{url}> review-queue paused automated reviews after 2/2', banner)
+            self.assertIn(f'<{r1}>', banner)
+            self.assertIn(f'<{r2}>', banner)
+            self.assertIn('Fix formatter', banner)
+
 
 if __name__ == '__main__':
     unittest.main()

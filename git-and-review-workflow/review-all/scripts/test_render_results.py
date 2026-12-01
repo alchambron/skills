@@ -650,6 +650,23 @@ class ReportTests(unittest.TestCase):
         self.assertIn("https://github.com/EnerZam/WebSynco_React_Front/pull/132#pullrequestreview-555", markdown)
         self.assertIn(str(self.output / "scenario-guide.html"), markdown)
 
+    def test_render_markdown_includes_prior_rounds_and_escalation_reason(self):
+        data = ledger()
+        pr = data["prs"][0]
+        pr["review"] = {"status": "issues", "findings": [], "standards": [], "spec": [], "limits": []}
+        pr["review_history"] = {"prior_changes_requested_count": 2, "is_follow_up": True}
+        pr["publication"] = {
+            "status": "not_requested",
+            "reason": "Whack-a-mole float fixes belong at the formatter boundary; escalating to Alexis",
+        }
+        pr["live"] = {"status": "not_required", "reason": "Escalated to Alexis for human direction"}
+        pr["scenarios"] = []
+        summary = self.render(data)
+        markdown = Path(summary["markdown"]).read_text(encoding="utf-8")
+        self.assertIn("2 prior `CHANGES_REQUESTED` review(s)", markdown)
+        self.assertIn("not_requested", markdown)
+        self.assertIn("formatter boundary; escalating to Alexis", markdown)
+
 
 if __name__ == "__main__":
     unittest.main()

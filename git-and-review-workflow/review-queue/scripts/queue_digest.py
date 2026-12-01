@@ -44,7 +44,10 @@ def review_result(token, job, result):
     ping_alexis = bool(result.get('ping_alexis'))
     if outcome == 'completed' and path:
         if ping_alexis:
-            ping = f'{key} re-requested at reviewed head, needs Alexis decision'
+            if result.get('publication') == 'reused':
+                ping = f'{key} re-requested at reviewed head, needs Alexis decision'
+            else:
+                ping = f'{key} review escalated, needs Alexis decision'
         elif result.get('verdict') == 'issues':
             ping = f'{key} changes requested, see report'
         else:
@@ -178,6 +181,23 @@ def render_markdown(data):
             url = row['url']
             message = row['ping'].removeprefix(f'{url} ')
             lines.append(f'- {safe_url(url)} {one_line(message)}')
+            review_rounds = row.get('review_rounds')
+            if isinstance(review_rounds, dict):
+                for idx, rnd in enumerate(review_rounds.get('rounds') or [], 1):
+                    if not isinstance(rnd, dict):
+                        continue
+                    parts = [f'Round {idx}']
+                    submitted = str(rnd.get('submitted_at') or '')[:10]
+                    commit = str(rnd.get('commit_id') or '')[:8]
+                    meta = ' · '.join(p for p in (submitted, commit) if p)
+                    if meta:
+                        parts.append(f'({one_line(meta)})')
+                    detail = ' '.join(parts)
+                    if rnd.get('review_url'):
+                        detail += f" · {safe_url(rnd['review_url'])}"
+                    if rnd.get('summary'):
+                        detail += f" — {one_line(rnd['summary'])}"
+                    lines.append(f'  - {detail}')
 
     lines.extend(['', '## Recorded results', '', f"Exported {data['generated_at']}.", ''])
     if not data['reviews']:

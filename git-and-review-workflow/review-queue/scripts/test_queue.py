@@ -55,11 +55,16 @@ def search_hit(pr):
 class GitHub:
     def __init__(self, prs):
         self.prs = {(pr['base']['repo']['full_name'], pr['number']): pr for pr in prs}
+        self.reviews = {}
+        self.review_errors = {}
         self.requests = []
         self.search_hits = None
 
     def add(self, pr):
         self.prs[(pr['base']['repo']['full_name'], pr['number'])] = pr
+
+    def set_reviews(self, number, reviews, repo=JOULE):
+        self.reviews[(repo, number)] = list(reviews)
 
     def get(self, endpoint, parameters=None):
         self.requests.append((endpoint, parameters))
@@ -83,10 +88,18 @@ class GitHub:
             start = (page - 1) * per_page
             return {'total_count': len(hits), 'incomplete_results': False,
                     'items': hits[start:start + per_page]}
-        # repos/OWNER/REPO/pulls/NUMBER
+        # repos/OWNER/REPO/pulls/NUMBER[/reviews]
         parts = endpoint.split('/')
         repo = f'{parts[1]}/{parts[2]}'
         number = int(parts[4])
+        if len(parts) == 6 and parts[5] == 'reviews':
+            if (repo, number) in self.review_errors:
+                raise self.review_errors[(repo, number)]
+            items = self.reviews.get((repo, number), [])
+            page = (parameters or {}).get('page', 1)
+            per_page = (parameters or {}).get('per_page', 100)
+            start = (page - 1) * per_page
+            return items[start:start + per_page]
         return self.prs[(repo, number)]
 
 
@@ -197,12 +210,17 @@ class QueueTests(unittest.TestCase):
         selection = self.plan('--number', '12')
         self.assertEqual([12], [row['number'] for row in selection['selected']])
         self.assertEqual(self.checkouts[JOULE], selection['selected'][0]['checkout'])
-        self.assertEqual(['user', f'repos/{JOULE}/pulls/12'], [call[0] for call in self.api.requests])
+        self.assertEqual(
+            ['user', f'repos/{JOULE}/pulls/12', f'repos/{JOULE}/pulls/12/reviews'],
+            [call[0] for call in self.api.requests],
+        )
         for number, expected_msg in (('13', 'no current direct request'), ('14', 'draft PR')):
+            before = len(self.api.requests)
             result = self.plan('--number', number)
             self.assertFalse(result['selected'])
             self.assertIn(expected_msg, result['skipped'][0]['reason'])
             self.assertNotIn('ping', self.last_plan_stdout['skipped'][0])
+            self.assertFalse(any(ep.endswith('/reviews') for ep, _ in self.api.requests[before:]))
 
     def test_multi_repo_search_discovers_all_repos_and_flags_unmapped_checkout(self):
         missing_repo = 'EnerZam/Uncloned_Repo'
@@ -709,6 +727,203 @@ class QueueTests(unittest.TestCase):
         path = self.state / 'digest/2026-11-19.json'
         self.assertEqual({'exports': [str(path)], 'failures': {}}, result)
         self.assertEqual(before_midnight.isoformat(), json.loads(path.read_text())['reviews'][0]['finished_at'])
+
+    def test_round_cap_from_github_reviews_escalates_instead_of_dispatching(self):
+        self.api.prs = {}
+        self.api.add(pull(1845, repo=JOULE, head='d' * 40))
+
+        def gh_review(rid, state, commit_id, submitted_at, user='alchambron', body='Fix finding'):
+            return {
+                'id': rid,
+                'user': {'login': user},
+                'state': state,
+                'commit_id': commit_id,
+                'submitted_at': submitted_at,
+                'html_url': f'https://github.com/{JOULE}/pull/1845#pullrequestreview-{rid}',
+                'body': body,
+            }
+
+        # 1 CHANGES_REQUESTED by alchambron (+ noise from other reviewer/comment/dismissed) stays under cap (2).
+        self.api.set_reviews(1845, [
+            gh_review(101, 'CHANGES_REQUESTED', '1' * 40, '2026-11-23T10:00:00Z', body='Round 1: fix truncateToDecimals'),
+            gh_review(102, 'CHANGES_REQUESTED', '1' * 40, '2026-11-23T11:00:00Z', user='other-dev'),
+            gh_review(103, 'COMMENTED', '2' * 40, '2026-11-23T12:00:00Z'),
+            gh_review(104, 'DISMISSED', '2' * 40, '2026-11-23T13:00:00Z'),
+        ])
+        under_cap = self.plan('--repo', JOULE, '--number', '1845')
+        self.assertEqual([f'{JOULE}#1845'], [row['key'] for row in under_cap['selected']])
+        rounds_meta = under_cap['selected'][0]['review_rounds']
+        self.assertEqual((1, 2, False, 2, 1), (
+            rounds_meta['count'], rounds_meta['cap'], rounds_meta['cap_reached'],
+            rounds_meta['next_round'], rounds_meta['remaining_before_cap'],
+        ))
+
+        # 2nd CHANGES_REQUESTED by alchambron hits cap (even with empty local queue state) -> escalate to Alexis.
+        # Add >100 commented reviews in between to verify review-list pagination too.
+        paginated = [
+            gh_review(101, 'CHANGES_REQUESTED', '1' * 40, '2026-11-23T10:00:00Z', body='Round 1: fix truncateToDecimals'),
+            *[gh_review(200 + i, 'COMMENTED', '2' * 40, f'2026-11-23T14:{i // 60:02d}:{i % 60:02d}Z', user='other-dev')
+              for i in range(105)],
+            gh_review(305, 'CHANGES_REQUESTED', '2' * 40, '2026-11-24T12:00:00Z', body='Round 2: float artifact'),
+        ]
+        self.api.set_reviews(1845, paginated)
+        at_cap = self.plan('--repo', JOULE, '--number', '1845')
+        self.assertEqual([], at_cap['selected'])
+        self.assertEqual(1, len(at_cap['skipped']))
+        skipped = at_cap['skipped'][0]
+        self.assertEqual('needs_attention', skipped['status'])
+        self.assertTrue(skipped['ping_alexis'])
+        self.assertIn('2/2 CHANGES_REQUESTED', skipped['reason'])
+        self.assertIn('2026-11-23 @ 11111111, 2026-11-24 @ 22222222', skipped['ping'])
+        self.assertEqual(2, skipped['review_rounds']['count'])
+        self.assertTrue(skipped['review_rounds']['cap_reached'])
+        self.assertTrue(self.last_plan_stdout['skipped'][0]['ping_alexis'])
+        self.assertEqual(2, self.last_plan_stdout['skipped'][0]['review_rounds']['count'])
+
+        # Repeat plan at same head does not duplicate skip in state or digest; digest shows Needs attention + links.
+        self.plan('--repo', JOULE, '--number', '1845')
+        today = queue.digest_date(queue.now()).isoformat()
+        digest_json = json.loads((self.state / f'digest/{today}.json').read_text())
+        matching_skips = [s for s in digest_json['skips'] if s.get('pr_key') == f'{JOULE}#1845']
+        self.assertEqual(1, len(matching_skips))
+        digest_md = (self.state / f'digest/{today}.md').read_text()
+        self.assertIn('## Needs attention', digest_md)
+        self.assertIn(f'https://github.com/{JOULE}/pull/1845#pullrequestreview-101', digest_md)
+        self.assertIn(f'https://github.com/{JOULE}/pull/1845#pullrequestreview-305', digest_md)
+
+        # An APPROVED review by alchambron resets the round counter for subsequent re-requests.
+        self.api.set_reviews(1845, paginated + [
+            gh_review(400, 'APPROVED', '3' * 40, '2026-11-25T10:00:00Z', body='Looks good'),
+        ])
+        reset_plan = self.plan('--repo', JOULE, '--number', '1845')
+        self.assertEqual([f'{JOULE}#1845'], [row['key'] for row in reset_plan['selected']])
+        self.assertEqual(0, reset_plan['selected'][0]['review_rounds']['count'])
+
+    def test_round_cap_from_durable_queue_state_and_deduplication_with_github(self):
+        self.api.prs = {}
+        self.api.add(pull(1845, repo=JOULE, head='e' * 40))
+        url1 = f'https://github.com/{JOULE}/pull/1845#pullrequestreview-101'
+        url2 = f'https://github.com/{JOULE}/pull/1845#pullrequestreview-102'
+
+        # 1 verified REQUEST_CHANGES in queue state + same review URL on GitHub must NOT double-count.
+        queue.save_state(self.state, {'version': 2, 'jobs': {
+            'tok-1': {
+                'repository': JOULE, 'number': 1845, 'pr_key': f'{JOULE}#1845', 'status': 'finished',
+                'pins': {'head': '1' * 40, 'base': BASE}, 'run_dir': '/r1', 'thread': 't1', 'phase': 'static',
+                'finished_at': '2026-11-23T10:00:00+00:00',
+                'result': {'status': 'completed', 'verdict': 'issues', 'publication': 'verified',
+                           'review_url': url1, 'html_path': '/r1/report/scenario-guide.html',
+                           'ping': f'{JOULE}#1845 changes requested, see report'},
+            },
+        }})
+        self.api.set_reviews(1845, [{
+            'id': 101, 'user': {'login': 'alchambron'}, 'state': 'CHANGES_REQUESTED',
+            'commit_id': '1' * 40, 'submitted_at': '2026-11-23T10:00:00Z', 'html_url': url1, 'body': 'Round 1',
+        }])
+        deduped = self.plan('--repo', JOULE, '--number', '1845')
+        self.assertEqual([f'{JOULE}#1845'], [row['key'] for row in deduped['selected']])
+        self.assertEqual(1, deduped['selected'][0]['review_rounds']['count'])
+
+        # 2 verified REQUEST_CHANGES in durable queue state trigger cap even when GitHub returns [].
+        state = queue.read_state(self.state)
+        state['jobs']['tok-2'] = {
+            'repository': JOULE, 'number': 1845, 'pr_key': f'{JOULE}#1845', 'status': 'finished',
+            'pins': {'head': '2' * 40, 'base': BASE}, 'run_dir': '/r2', 'thread': 't2', 'phase': 'static',
+            'finished_at': '2026-11-24T10:00:00+00:00',
+            'result': {'status': 'completed', 'verdict': 'issues', 'publication': 'verified',
+                       'review_url': url2, 'html_path': '/r2/report/scenario-guide.html',
+                       'ping': f'{JOULE}#1845 changes requested, see report'},
+        }
+        queue.save_state(self.state, state)
+        self.assertEqual(2, queue.read_state(self.state)['prs'][f'{JOULE}#1845']['changes_requested_rounds'])
+        self.api.set_reviews(1845, [])
+        capped = self.plan('--repo', JOULE, '--number', '1845')
+        self.assertEqual([], capped['selected'])
+        self.assertEqual('needs_attention', capped['skipped'][0]['status'])
+        self.assertEqual(2, capped['skipped'][0]['review_rounds']['count'])
+
+        # Explicit --max-rounds 3 allows Round 3; invalid --max-rounds 0 fails closed.
+        allowed = self.plan('--repo', JOULE, '--number', '1845', '--max-rounds', '3')
+        self.assertEqual([f'{JOULE}#1845'], [row['key'] for row in allowed['selected']])
+        self.assertEqual(3, allowed['selected'][0]['review_rounds']['cap'])
+        self.cli('plan', '--repo', JOULE, '--number', '1845', '--max-rounds', '0',
+                 '--output', str(self.selection), expected=2)
+
+    def test_claim_guard_and_review_fetch_failure_enforce_round_cap_fail_closed(self):
+        self.api.prs = {}
+        self.api.add(pull(1845, repo=JOULE, head=HEAD))
+        r1 = {'id': 1, 'user': {'login': 'alchambron'}, 'state': 'CHANGES_REQUESTED',
+              'commit_id': '1' * 40, 'submitted_at': '2026-11-23T10:00:00Z',
+              'html_url': f'https://github.com/{JOULE}/pull/1845#pullrequestreview-1', 'body': 'R1'}
+        r2 = {'id': 2, 'user': {'login': 'alchambron'}, 'state': 'CHANGES_REQUESTED',
+              'commit_id': '2' * 40, 'submitted_at': '2026-11-24T10:00:00Z',
+              'html_url': f'https://github.com/{JOULE}/pull/1845#pullrequestreview-2', 'body': 'R2'}
+
+        # Plan with 1 prior review succeeds; if 2nd review lands before claim, claim blocks.
+        self.api.set_reviews(1845, [r1])
+        self.plan('--repo', JOULE, '--number', '1845')
+        self.api.set_reviews(1845, [r1, r2])
+        blocked_claim = self.claim(expected=2)
+        self.assertIn('automated review round cap reached', blocked_claim['reason'])
+
+        # Plan & claim with 1 prior review succeeds; if 2nd review lands before guard, guard blocks.
+        self.api.set_reviews(1845, [r1])
+        self.plan('--repo', JOULE, '--number', '1845')
+        token = self.claim()['token']
+        self.api.set_reviews(1845, [r1, r2])
+        blocked_guard = json.loads(self.cli('guard', '--token', token, expected=2))
+        self.assertIn('automated review round cap reached', blocked_guard['reason'])
+
+        # Review-history fetch error fails closed during plan (PR is skipped, never selected).
+        self.api.add(pull(1846, repo=JOULE, head=HEAD))
+        self.api.review_errors[(JOULE, 1846)] = RuntimeError('GitHub 502')
+        failed_plan = self.plan('--repo', JOULE, '--number', '1846')
+        self.assertEqual([], failed_plan['selected'])
+        self.assertIn('failed to fetch PR review history', failed_plan['skipped'][0]['reason'])
+
+    def test_unpublished_issues_escalation_requires_ping_alexis_and_emits_escalated_ping(self):
+        self.api.prs = {}
+        self.api.add(pull(1845, repo=JOULE, head=HEAD))
+        self.api.set_reviews(1845, [{
+            'id': 1, 'user': {'login': 'alchambron'}, 'state': 'CHANGES_REQUESTED',
+            'commit_id': '1' * 40, 'submitted_at': '2026-11-23T10:00:00Z',
+            'html_url': f'https://github.com/{JOULE}/pull/1845#pullrequestreview-1', 'body': 'Round 1',
+        }])
+        self.plan('--repo', JOULE, '--number', '1845')
+        token = self.claim()['token']
+        escalated_ledger = self.ledger(
+            1845,
+            {'status': 'not_required', 'reason': 'Escalated to Alexis instead of posting another REQUEST_CHANGES'},
+            repo=JOULE,
+            review={'status': 'issues', 'findings': [{
+                'severity': 'P2', 'title': 'Formatter boundary needed',
+                'body': 'Chasing per-call-site floats causes whack-a-mole; fix at formatter boundary',
+                'path': 'src/numberUtils.ts', 'line': 10, 'side': 'RIGHT', 'origin': 'static',
+            }], 'standards': [], 'spec': [], 'limits': []},
+            publication={
+                'status': 'not_requested',
+                'reason': 'Whack-a-mole float loop; escalating to Alexis with architectural recommendation',
+            },
+            review_basis={'mode': 'incremental', 'kind': 'moved'},
+        )
+        self.render(escalated_ledger)
+
+        # Completing without --ping-alexis must fail closed.
+        rejected = json.loads(self.cli('finish', '--token', token, '--status', 'completed',
+                                       '--cleanup-verified', expected=2))
+        self.assertIn('unpublished issues escalation requires --ping-alexis', rejected['reason'])
+
+        # --ping-alexis without --reason must fail closed.
+        self.cli('finish', '--token', token, '--status', 'completed', '--cleanup-verified',
+                 '--ping-alexis', expected=2)
+
+        # --ping-alexis with --reason succeeds and emits escalated ping.
+        finished = json.loads(self.cli(
+            'finish', '--token', token, '--status', 'completed', '--cleanup-verified',
+            '--ping-alexis', '--reason', 'Whack-a-mole float fixes belong at formatter boundary',
+        ))
+        self.assertEqual(f'{JOULE}#1845 review escalated, needs Alexis decision', finished['ping'])
+        self.assertTrue(finished['ping_alexis'])
 
 
 if __name__ == '__main__':

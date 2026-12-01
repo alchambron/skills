@@ -100,7 +100,7 @@ def initialize(snapshot_path, output):
             pr["repository"], pr["number"] = match[1], int(match[2])
         repository_parts(pr["repository"])
         pr["title"] = pr["title"] or "Unavailable PR title"
-        for key in ("project_type", "project_label", "runtime_provenance", "review_basis"):
+        for key in ("project_type", "project_label", "runtime_provenance", "review_basis", "review_history", "review_rounds"):
             if key in candidate:
                 pr[key] = copy.deepcopy(candidate[key])
         pr["coverage_gaps"] = list(candidate.get("coverage", {}).get("warnings", []))
@@ -235,6 +235,7 @@ def summarize_ledger(path):
             "live": (pr.get("live") or {}).get("status"),
             "scenarios": counts,
             "review_request": (pr.get("review_request") or {}).get("status"),
+            "prior_changes_requested": (pr.get("review_history") or {}).get("prior_changes_requested_count", 0),
             "pending_cleanup": len(pr.get("pending_cleanup", [])),
         })
     return {"prs": rows, "pr_count": len(rows), "collected_at": data.get("collected_at"), "resumed_at": data.get("resumed_at")}

@@ -464,6 +464,9 @@ def render_markdown(data, output_dir):
             f"- **Verdict:** `{review.get('status', 'pending')}` · **Freshness:** `{pr.get('freshness', 'unknown')}`"
             f" · **Pins:** head `{head[:12]}` / base `{base[:12]}`",
         ])
+        prior_rounds = (pr.get("review_history") or {}).get("prior_changes_requested_count")
+        if isinstance(prior_rounds, int) and prior_rounds > 0:
+            lines.append(f"- **Prior rounds:** {prior_rounds} prior `CHANGES_REQUESTED` review(s)")
         if actions:
             lines.append(f"- **Next actions:** {md_cell(actions)}")
 
@@ -523,7 +526,10 @@ def render_markdown(data, output_dir):
             joined = ", ".join(f"[thread {i}]({u})" for i, u in enumerate(reused_threads, 1))
             lines.append(f"- GitHub review threads ({pub.get('display_status', pub.get('status'))}): {joined}")
         else:
-            lines.append(f"- GitHub review: none (`{pub.get('display_status', pub.get('status', 'pending'))}`)")
+            pub_status = pub.get("display_status", pub.get("status", "pending"))
+            pub_reason = pub.get("reason")
+            pub_detail = f"`{pub_status}` — {md_cell(pub_reason)}" if pub_reason else f"`{pub_status}`"
+            lines.append(f"- GitHub review: none ({pub_detail})")
         lines.append(f"- HTML report: [scenario-guide.html]({guide_path}) · [inline-report.html]({inline_path})")
         lines.append(f"- Markdown summary: [summary.md]({summary_path})")
 

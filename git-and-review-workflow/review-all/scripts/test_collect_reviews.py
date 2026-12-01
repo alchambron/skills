@@ -264,6 +264,51 @@ class CollectionTests(unittest.TestCase):
         self.assertEqual(snapshot["prs"][0]["collection_status"], "failed")
         self.assertFalse((Path(self.temporary.name) / "private").exists())
 
+    def test_review_history_summarizes_prior_changes_requested_rounds_since_approval(self):
+        api = FakeGitHub()
+        endpoint = "repos/EnerZam/JouleMV/pulls/10"
+        api.responses[(endpoint + "/reviews", 1)] = [
+            {"id": 1, "user": {"login": "reviewer"}, "state": "CHANGES_REQUESTED", "commit_id": "1" * 40,
+             "submitted_at": "2026-11-20T10:00:00Z", "html_url": "https://github.com/EnerZam/JouleMV/pull/10#pullrequestreview-1",
+             "body": "Old pre-approval round"},
+            {"id": 2, "user": {"login": "reviewer"}, "state": "APPROVED", "commit_id": "2" * 40,
+             "submitted_at": "2026-11-21T10:00:00Z", "html_url": "https://github.com/EnerZam/JouleMV/pull/10#pullrequestreview-2",
+             "body": "LGTM"},
+            {"id": 3, "user": {"login": "other-user"}, "state": "CHANGES_REQUESTED", "commit_id": "3" * 40,
+             "submitted_at": "2026-11-22T10:00:00Z", "html_url": "https://github.com/EnerZam/JouleMV/pull/10#pullrequestreview-3",
+             "body": "Other reviewer"},
+            {"id": 4, "user": {"login": "Reviewer"}, "state": "CHANGES_REQUESTED", "commit_id": "4" * 40,
+             "submitted_at": "2026-11-23T10:00:00Z", "html_url": "https://github.com/EnerZam/JouleMV/pull/10#pullrequestreview-4",
+             "body": "Once those checks pass, that closes this review."},
+            {"id": 5, "user": {"login": "reviewer"}, "state": "COMMENTED", "commit_id": "4" * 40,
+             "submitted_at": "2026-11-23T11:00:00Z", "html_url": "https://github.com/EnerZam/JouleMV/pull/10#pullrequestreview-5",
+             "body": "Reply comment"},
+            {"id": 6, "user": {"login": "reviewer"}, "state": "DISMISSED", "commit_id": "4" * 40,
+             "submitted_at": "2026-11-23T12:00:00Z", "html_url": "https://github.com/EnerZam/JouleMV/pull/10#pullrequestreview-6",
+             "body": "Dismissed"},
+        ]
+        api.responses[(endpoint + "/comments", 1)] = [{"id": 10}, {"id": 11}]
+        api.graphql_responses = [{
+            "repository": {"pullRequest": {"reviewThreads": {
+                "nodes": [
+                    {"id": "t1", "isResolved": False, "isOutdated": False,
+                     "comments": {"totalCount": 1, "nodes": [{"id": "c1", "databaseId": 10}],
+                                  "pageInfo": {"hasNextPage": False, "endCursor": None}}},
+                    {"id": "t2", "isResolved": True, "isOutdated": True,
+                     "comments": {"totalCount": 1, "nodes": [{"id": "c2", "databaseId": 11}],
+                                  "pageInfo": {"hasNextPage": False, "endCursor": None}}},
+                ],
+                "pageInfo": {"hasNextPage": False, "endCursor": None},
+            }}}
+        }]
+        snapshot = self.run_collection(api)
+        rh = snapshot["prs"][0]["review_history"]
+        self.assertTrue(rh["is_follow_up"])
+        self.assertEqual(rh["prior_changes_requested_count"], 1)
+        self.assertEqual(rh["unresolved_thread_count"], 1)
+        self.assertEqual(rh["prior_changes_requested_reviews"][0]["id"], 4)
+        self.assertIn("closes this review", rh["prior_changes_requested_reviews"][0]["body"])
+
 
 class TransportTests(unittest.TestCase):
     def test_transport_uses_only_get_and_read_only_graphql_with_argv(self):
