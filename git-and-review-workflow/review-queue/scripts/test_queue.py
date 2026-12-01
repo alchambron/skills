@@ -960,6 +960,47 @@ class QueueTests(unittest.TestCase):
         self.assertEqual(2, next_plan['skipped'][0]['review_rounds']['count'])
         self.assertEqual('queue_escalation', next_plan['skipped'][0]['review_rounds']['rounds'][-1]['source'])
 
+    def test_pre_approval_review_finished_after_approval_and_dismissed_reviews_are_not_readded(self):
+        self.api.prs = {}
+        self.api.add(pull(1845, repo=JOULE, head='f' * 40))
+        url101 = f'https://github.com/{JOULE}/pull/1845#pullrequestreview-101'
+        url104 = f'https://github.com/{JOULE}/pull/1845#pullrequestreview-104'
+        queue.save_state(self.state, {'version': 2, 'jobs': {
+            'tok-published-before-approval': {
+                'repository': JOULE, 'number': 1845, 'pr_key': f'{JOULE}#1845', 'status': 'finished',
+                'pins': {'head': '1' * 40, 'base': BASE}, 'run_dir': '/r101', 'thread': 't101', 'phase': 'static',
+                # Finished AFTER approval (10:00:30Z), though review #101 was submitted BEFORE approval (10:00:00Z).
+                'finished_at': '2026-11-25T10:01:00+00:00',
+                'result': {'status': 'completed', 'verdict': 'issues', 'publication': 'verified',
+                           'review_url': url101, 'html_path': '/r101/report/scenario-guide.html',
+                           'ping': f'{JOULE}#1845 changes requested, see report'},
+            },
+            'tok-dismissed': {
+                'repository': JOULE, 'number': 1845, 'pr_key': f'{JOULE}#1845', 'status': 'finished',
+                'pins': {'head': '4' * 40, 'base': BASE}, 'run_dir': '/r104', 'thread': 't104', 'phase': 'static',
+                'finished_at': '2026-11-25T12:01:00+00:00',
+                'result': {'status': 'completed', 'verdict': 'issues', 'publication': 'verified',
+                           'review_url': url104, 'html_path': '/r104/report/scenario-guide.html',
+                           'ping': f'{JOULE}#1845 changes requested, see report'},
+            },
+        }})
+        self.api.set_reviews(1845, [
+            {'id': 101, 'user': {'login': 'alchambron'}, 'state': 'CHANGES_REQUESTED',
+             'commit_id': '1' * 40, 'submitted_at': '2026-11-25T10:00:00Z', 'html_url': url101, 'body': 'Pre-approval'},
+            {'id': 102, 'user': {'login': 'alchambron'}, 'state': 'APPROVED',
+             'commit_id': '2' * 40, 'submitted_at': '2026-11-25T10:00:30Z',
+             'html_url': f'https://github.com/{JOULE}/pull/1845#pullrequestreview-102', 'body': 'LGTM'},
+            {'id': 103, 'user': {'login': 'alchambron'}, 'state': 'CHANGES_REQUESTED',
+             'commit_id': '3' * 40, 'submitted_at': '2026-11-25T11:00:00Z',
+             'html_url': f'https://github.com/{JOULE}/pull/1845#pullrequestreview-103', 'body': 'Post-approval round 1'},
+            {'id': 104, 'user': {'login': 'alchambron'}, 'state': 'DISMISSED',
+             'commit_id': '4' * 40, 'submitted_at': '2026-11-25T12:00:00Z', 'html_url': url104, 'body': 'Dismissed'},
+        ])
+        result = self.plan('--repo', JOULE, '--number', '1845')
+        self.assertEqual([f'{JOULE}#1845'], [row['key'] for row in result['selected']])
+        self.assertEqual(1, result['selected'][0]['review_rounds']['count'])
+        self.assertEqual([103], [r['id'] for r in result['selected'][0]['review_rounds']['rounds']])
+
 
 if __name__ == '__main__':
     unittest.main()

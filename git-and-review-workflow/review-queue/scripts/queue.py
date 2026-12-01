@@ -157,6 +157,21 @@ def count_changes_requested_rounds(github_reviews, state, key, login=LOGIN):
     ]
     local_jobs.sort(key=lambda job: str(job.get('finished_at') or job.get('started_at') or ''))
 
+    excluded_ids, excluded_urls, unmatched_excluded_commits = set(), set(), []
+    for idx, item in enumerate(own_reviews):
+        if idx > last_approved_idx and item.get('state') != 'DISMISSED':
+            continue
+        if isinstance(item.get('id'), int) and not isinstance(item.get('id'), bool):
+            excluded_ids.add(item['id'])
+        rid = _review_id_from_url(item.get('html_url'))
+        if rid is not None:
+            excluded_ids.add(rid)
+        norm = _normalize_review_url(item.get('html_url'))
+        if norm:
+            excluded_urls.add(norm)
+        if item.get('state') in ('CHANGES_REQUESTED', 'DISMISSED') and item.get('commit_id'):
+            unmatched_excluded_commits.append(str(item['commit_id']).casefold())
+
     seen_ids = set()
     for r in github_rounds:
         if isinstance(r.get('id'), int) and not isinstance(r.get('id'), bool):
@@ -177,11 +192,11 @@ def count_changes_requested_rounds(github_reviews, state, key, login=LOGIN):
     for job in local_jobs:
         finished_at = job.get('finished_at')
         finished_dt = _parse_iso_dt(finished_at)
-        if last_approved_dt is not None and finished_dt is not None and finished_dt <= last_approved_dt:
-            continue
-        local_matching_count += 1
         result = job['result']
         if result.get('publication') == 'not_requested':
+            if last_approved_dt is not None and finished_dt is not None and finished_dt <= last_approved_dt:
+                continue
+            local_matching_count += 1
             local_extra_rounds.append({
                 'source': 'queue_escalation',
                 'id': None,
@@ -195,13 +210,26 @@ def count_changes_requested_rounds(github_reviews, state, key, login=LOGIN):
         rid = _review_id_from_url(url)
         norm_url = _normalize_review_url(url)
         head = str((job.get('pins') or {}).get('head') or '').casefold()
+        if (rid is not None and rid in excluded_ids) or (norm_url and norm_url in excluded_urls):
+            if head and head in unmatched_excluded_commits:
+                unmatched_excluded_commits.remove(head)
+            continue
         if (rid is not None and rid in seen_ids) or (norm_url and norm_url in seen_urls):
+            local_matching_count += 1
             if head and head in unmatched_gh_commits:
                 unmatched_gh_commits.remove(head)
             continue
-        if rid is None and head and head in unmatched_gh_commits:
-            unmatched_gh_commits.remove(head)
+        if rid is None and head:
+            if head in unmatched_gh_commits:
+                local_matching_count += 1
+                unmatched_gh_commits.remove(head)
+                continue
+            if head in unmatched_excluded_commits:
+                unmatched_excluded_commits.remove(head)
+                continue
+        if last_approved_dt is not None and finished_dt is not None and finished_dt <= last_approved_dt:
             continue
+        local_matching_count += 1
         if rid is not None:
             seen_ids.add(rid)
         if norm_url:
