@@ -19,6 +19,7 @@ from pathlib import Path
 import re
 import subprocess
 import sys
+import tempfile
 import uuid
 from datetime import date, datetime, timezone
 from zoneinfo import ZoneInfo
@@ -28,6 +29,16 @@ REPOSITORY = 'EnerZam/JouleMV'
 LOGIN = 'alchambron'
 TORONTO = ZoneInfo('America/Toronto')
 DEFAULT_STATE = Path.home()/'.codex/review-state/respond-queue'
+REVIEW_STATE = DEFAULT_STATE.with_name('review-queue')
+PROJECTS = Path('/Users/alchambron/Documents/Projects')
+DEFAULT_CHECKOUTS = {
+    REPOSITORY: PROJECTS/'Joule_MV/JouleMV',
+    'EnerZam/WebSynco_React_Front': PROJECTS/'WebSynco/WebSynco_React_Front',
+    'EnerZam/WebSynco': PROJECTS/'WebSynco/WebSynco',
+    'EnerZam/WebSynco_React_Native': PROJECTS/'WebSynco/WebSynco_React_Native',
+    'EnerZam/EnerZam_UI_React': PROJECTS/'EnerZam/EnerZam_UI_React',
+}
+REPO_NAMES = {repo.casefold(): repo for repo in DEFAULT_CHECKOUTS}
 INTEGRATION_BRANCHES = ('work',)
 TERMINAL = ('completed', 'handoff', 'skipped')
 SETTLED_CI = ('passed', 'failed', 'missing')
@@ -35,6 +46,9 @@ HANDOFF_KINDS = ('external_hold', 'infra_blocked', 'needs_decision')
 SKIP_LIMIT = 200
 SEMVER = re.compile(r'(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)')
 SHA = re.compile(r'[0-9a-f]{40}')
+SLUG = re.compile(r'[A-Za-z0-9_.-]+')
+PR_URL = re.compile(r'https://github\.com/([^/]+/[^/]+)/pull/([0-9]+)', re.IGNORECASE)
+EXCLUSION_REASON = 'excluded by the local response queue policy'
 # Pure policy sign-off holds explicitly approve from the reviewer's side and set
 # Request changes solely because the PR touches a sign-off-gated file. Any extra
 # comments, questions, or fix wording falls through to full analysis (fail-closed).
@@ -54,10 +68,11 @@ INFRA_BLOCKED_RE = re.compile(
     r'zero workflow runs|zero actions runs|infrastructure|offline|mac busy|host unavailable|github unavailable',
     re.IGNORECASE,
 )
-BATCH_DEFAULTS = dict(number=None, feedback_batch=None, head=None, fix_rounds=0, status='unknown',
+PR_DEFAULTS = dict(repository=None, number=None, pr_key=None)
+BATCH_DEFAULTS = dict(**PR_DEFAULTS, feedback_batch=None, head=None, fix_rounds=0, status='unknown',
                       actions=[], commits=[], replies=[], re_request={}, ci={'state': 'unknown'},
                       handoff_reason=None, handoff_kind=None)
-JOB_DEFAULTS = dict(number=None, phase=None, head=None, batch_key=None, run_dir=None, thread=None,
+JOB_DEFAULTS = dict(**PR_DEFAULTS, phase=None, head=None, batch_key=None, run_dir=None, thread=None,
                     status='unknown', started_at=None)
 
 
@@ -69,6 +84,115 @@ def load(name, path):
 
 
 shared_slots = load('review_response_shared_slots', Path(__file__).with_name('shared_slots.py'))
+
+
+def normalize_repo(value):
+    parts = value.strip().split('/') if isinstance(value, str) else []
+    if len(parts) != 2 or any(not SLUG.fullmatch(part) or part in ('.', '..') for part in parts):
+        raise ValueError(f'invalid repository identity: {value!r}')
+    # GitHub repository identities are case-insensitive.
+    return REPO_NAMES.get('/'.join(parts).casefold(), '/'.join(parts).casefold())
+
+
+def pr_key(repository, number):
+    return f'{normalize_repo(repository)}#{int(number)}'
+
+
+def pr_fields(repository, number):
+    return dict(repository=normalize_repo(repository), number=int(number), pr_key=pr_key(repository, number))
+
+
+def batch_key(repository, number, batch):
+    return f'{pr_key(repository, number)}:{batch}'
+
+
+def pull_url(repository, number):
+    return f'https://github.com/{repository}/pull/{number}'
+
+
+def url_identity(url):
+    match = PR_URL.fullmatch(url or '')
+    if not match:
+        raise ValueError(f'invalid pull request URL: {url!r}')
+    repository, number = match.groups()
+    return normalize_repo(repository), int(number)
+
+
+def read_json(path, default):
+    try:
+        return json.loads(path.read_text(encoding='utf-8'))
+    except FileNotFoundError:
+        return default
+
+
+def load_checkout_map(config=None):
+    explicit = config or os.environ.get('REVIEW_QUEUE_REPOS_CONFIG')
+    path = Path(explicit).expanduser() if explicit else REVIEW_STATE/'repos.json'
+    payload = json.loads(path.read_text()) if explicit else read_json(path, DEFAULT_CHECKOUTS)
+    mapping = payload.get('repositories', payload) if isinstance(payload, dict) else None
+    if not isinstance(mapping, dict):
+        raise ValueError(f'{path} must map repositories to local checkout paths')
+    checkouts = {}
+    for repository, checkout in mapping.items():
+        if checkout is not None and not isinstance(checkout, (str, Path)):
+            raise ValueError(f'invalid checkout path for {repository} in {path}')
+        checkouts[normalize_repo(repository)] = checkout
+    return checkouts
+
+
+def require_mapped(repository, checkout_map):
+    if repository not in checkout_map:
+        raise ValueError(f'{repository} is not in the repository map')
+    if repository not in DEFAULT_CHECKOUTS:
+        raise ValueError(f'{repository} is outside the standing response authorization')
+
+
+def resolve_checkout(repository, checkout_map):
+    raw = checkout_map.get(repository)
+    if not raw:
+        return None, f'no local checkout configured for {repository}'
+    path = Path(raw).expanduser().resolve()
+    if path.is_dir():
+        git = subprocess.run(['git', '-C', str(path), 'rev-parse', '--show-toplevel'],
+                             capture_output=True, text=True, timeout=10)
+        if git.returncode == 0 and Path(git.stdout.strip()).resolve() == path:
+            return str(path), None
+    return None, f'configured local checkout for {repository} is missing or not a git repository at {path}'
+
+
+def exclusion_keys(entries, source):
+    if not isinstance(entries, list):
+        raise ValueError(f'{source} must contain a skip_prs list')
+    keys = set()
+    for entry in entries:
+        repo, sep, number = str(entry).strip().rpartition('#')
+        if not sep:
+            repo = REPOSITORY
+        if type(entry) not in (int, str) or not re.fullmatch(r'[0-9]+', number) or int(number) < 1:
+            raise ValueError(f'{source} contains an invalid PR key: {entry!r}')
+        keys.add(pr_key(repo, number))
+    return keys
+
+
+def read_exclusion_file(path, required=False):
+    payload = json.loads(path.read_text()) if required else read_json(path, {'skip_prs': []})
+    return exclusion_keys(payload.get('skip_prs') if isinstance(payload, dict) else None, path)
+
+
+def exclusions(root, state, review_policy):
+    explicit = review_policy or os.environ.get('RESPOND_QUEUE_REVIEW_SKIP_PRS')
+    path = Path(explicit).expanduser() if explicit else REVIEW_STATE/'skip-prs.json'
+    # A review-queue replacement for an unavailable legacy shared source does
+    # not cancel any available respond-queue exclusions.
+    inline = state.get('skip_prs')
+    return (exclusion_keys([] if inline is None else inline, root/'state.json')
+            | read_exclusion_file(root/'skip-prs.json')
+            | read_exclusion_file(path, required=bool(explicit)))
+
+
+def require_not_excluded(root, state, review_policy, repository, number):
+    if pr_key(repository, number) in exclusions(root, state, review_policy):
+        raise ValueError(EXCLUSION_REASON)
 
 
 def parse_version(value, label):
@@ -164,12 +288,20 @@ def current_requests(reviews):
     return [r for r in latest.values() if r['state'] == 'CHANGES_REQUESTED']
 
 
-def eligible(pr, reviews, stack, triggers=None):
+def require_eligible_pr(pr, repository, checkout_map):
+    require_mapped(repository, checkout_map)
+    base_repo = ((pr.get('base') or {}).get('repo') or {}).get('full_name') or ''
+    if base_repo.casefold() != repository.casefold():
+        raise ValueError(f'PR base repository does not match {repository}')
+    if (pr.get('state') != 'open' or pr.get('draft') or
+            (pr.get('user') or {}).get('login', '').casefold() != LOGIN):
+        raise ValueError(f'expected an open, non-draft {repository} PR authored by {LOGIN}')
+
+
+def eligible(pr, reviews, stack, triggers=None, *, repository=REPOSITORY, checkout_map=None):
     """Return current change requests; with triggers, every batch trigger must still be current."""
-    if (pr.get('state') != 'open' or pr.get('user', {}).get('login', '').casefold() != LOGIN or
-            pr.get('base', {}).get('repo', {}).get('full_name', '').casefold() != REPOSITORY.casefold()):
-        raise ValueError('not an open authored JouleMV PR')
-    if not stack or any(p.get('user', {}).get('login', '').casefold() != LOGIN for p in stack):
+    require_eligible_pr(pr, repository, DEFAULT_CHECKOUTS if checkout_map is None else checkout_map)
+    if not stack or any((p.get('user') or {}).get('login', '').casefold() != LOGIN for p in stack):
         raise ValueError('mixed or unknown stack ownership')
     requests = current_requests(reviews)
     if not requests:
@@ -193,9 +325,11 @@ def stack_members(pr, inventory=None):
     Integration/default branches never link PRs, fork heads never link, and a
     branch heading two open PRs is ambiguous and fails closed.
     """
+    base_repo = pr['base']['repo']
+    repository = normalize_repo(base_repo.get('full_name'))
     if inventory is None:
-        inventory = pages(f'repos/{REPOSITORY}/pulls?state=open')
-    default = (pr.get('base', {}).get('repo') or {}).get('default_branch')
+        inventory = pages(f'repos/{repository}/pulls?state=open')
+    default = base_repo.get('default_branch')
     if not default:
         raise ValueError('unknown default branch; stack cannot be resolved')
     blocked = {default, *INTEGRATION_BRANCHES}
@@ -204,7 +338,7 @@ def stack_members(pr, inventory=None):
 
     def local_head(p):
         head = p.get('head') or {}
-        return ((head.get('repo') or {}).get('full_name', '').casefold() == REPOSITORY.casefold() and
+        return ((head.get('repo') or {}).get('full_name', '').casefold() == repository.casefold() and
                 head.get('ref') not in blocked and bool(head.get('ref')))
 
     heads = {}
@@ -231,18 +365,23 @@ def stack_members(pr, inventory=None):
     return [by_number[n] for n in sorted(group)]
 
 
-def snapshot(number, triggers=None):
-    pr = api(f'repos/{REPOSITORY}/pulls/{number}')
-    reviews = pages(f'repos/{REPOSITORY}/pulls/{number}/reviews')
-    requests = eligible(pr, reviews, stack_members(pr), triggers)
+def snapshot(number, triggers=None, *, repository=REPOSITORY, checkout_map=None):
+    mapping = DEFAULT_CHECKOUTS if checkout_map is None else checkout_map
+    require_mapped(repository, mapping)
+    pr = api(f'repos/{repository}/pulls/{number}')
+    if pr.get('number') != number:
+        raise ValueError('PR number does not match the requested number')
+    require_eligible_pr(pr, repository, mapping)
+    reviews = pages(f'repos/{repository}/pulls/{number}/reviews')
+    requests = eligible(pr, reviews, stack_members(pr), triggers, repository=repository, checkout_map=mapping)
     return pr, requests
 
 
-def live_feedback(snapshotter, number):
-    url = f'https://github.com/{REPOSITORY}/pull/{number}'
-    return snapshotter.build_snapshot(url, LOGIN, pages(f'repos/{REPOSITORY}/issues/{number}/comments'),
-                                      pages(f'repos/{REPOSITORY}/pulls/{number}/comments'),
-                                      pages(f'repos/{REPOSITORY}/pulls/{number}/reviews'))
+def live_feedback(snapshotter, number, *, repository=REPOSITORY, url=None):
+    return snapshotter.build_snapshot(url or pull_url(repository, number), LOGIN,
+                                      pages(f'repos/{repository}/issues/{number}/comments'),
+                                      pages(f'repos/{repository}/pulls/{number}/comments'),
+                                      pages(f'repos/{repository}/pulls/{number}/reviews'))
 
 
 def frozen_snapshot(path):
@@ -257,8 +396,10 @@ def batch_id(items):
     return hashlib.sha256(json.dumps(sorted((i['url'], i['date']) for i in items)).encode()).hexdigest()
 
 
-def ledger_entry(ledger_module, run_dir, number, batch):
-    entry = ledger_module.read(run_dir)['prs'].get(f'https://github.com/{REPOSITORY}/pull/{number}')
+def ledger_entry(ledger_module, run_dir, number, batch, *, repository=REPOSITORY):
+    entries = ledger_module.read(run_dir)['prs']
+    url = pull_url(repository, number).casefold()
+    entry = next((row for key, row in entries.items() if key.casefold() == url), None)
     if not entry:
         raise ValueError('PR missing from respond ledger')
     if batch_id(entry.get('untouched', [])) != batch:
@@ -266,17 +407,38 @@ def ledger_entry(ledger_module, run_dir, number, batch):
     return entry
 
 
+def read_state(root):
+    state = read_json(root/'state.json', {'schema_version': 2})
+    for key, value in (('jobs', {}), ('batches', {}), ('skips', []), ('pending_digest_dates', [])):
+        state.setdefault(key, value)
+    version = state.get('schema_version', 1)
+    if version == 2:
+        return state
+    if version != 1:
+        raise ValueError(f'unsupported response queue state schema {version!r}')
+    state['batches'] = {
+        f'{REPOSITORY}#{key}': {**row, **pr_fields(REPOSITORY, key.split(':', 1)[0])}
+        for key, row in state['batches'].items()
+    }
+    for job in state['jobs'].values():
+        job.update(pr_fields(REPOSITORY, job['number']))
+        if job.get('batch_key'):
+            job['batch_key'] = f"{REPOSITORY}#{job['batch_key']}"
+    for row in state['skips']:
+        match = PR_URL.fullmatch(row.get('url') or '') if isinstance(row, dict) else None
+        if match:
+            row.update(pr_fields(*match.groups()))
+    state['schema_version'] = 2
+    return state
+
+
 @contextmanager
 def locked(root):
     with shared_slots.locked(root):
-        path = root/'state.json'
-        state = json.loads(path.read_text()) if path.exists() else {
-            'schema_version': 1, 'jobs': {}, 'batches': {}, 'skips': [], 'pending_digest_dates': []}
-        for key, value in (('jobs', {}), ('batches', {}), ('skips', []), ('pending_digest_dates', [])):
-            state.setdefault(key, value)
+        state = read_state(root)
         yield state
         state['skips'] = state['skips'][-SKIP_LIMIT:]
-        save(path, state)
+        save(root/'state.json', state)
 
 
 def write_atomic(path, text):
@@ -332,17 +494,19 @@ def active_jobs(state):
     return [j for j in state['jobs'].values() if j.get('status') == 'active']
 
 
-def reserve(state, phase, number, head, batch, run_dir, thread, host_ready, *, state_root):
+def reserve(state, phase, number, head, batch, run_dir, thread, host_ready, *,
+            state_root, repository=REPOSITORY):
     if not host_ready:
         raise ValueError('Mac busy, offline or status unknown')
-    shared_slots.check_capacity(state_root, 'respond-queue', phase, number, active_jobs(state))
-    key = f'{number}:{batch}'
+    shared_slots.check_capacity(state_root, 'respond-queue', phase, number, active_jobs(state), repository=repository)
+    identity = pr_fields(repository, number)
+    key = batch_key(repository, number, batch)
     prior = state['batches'].get(key)
     if prior and prior['status'] in TERMINAL:
         raise ValueError('feedback batch already terminal')
     if phase == 'fix':
         waiting = [k for k, r in state['batches'].items()
-                   if r.get('number') == number and r.get('status') == 'waiting_ci']
+                   if r.get('pr_key') == identity['pr_key'] and r.get('status') == 'waiting_ci']
         if waiting:
             raise ValueError(f'CI pending for {waiting[0]}; settle it before another fixer on this PR')
         if not prior or prior['status'] not in ('analyzed', 'ci_settled', 'no_push'):
@@ -357,12 +521,12 @@ def reserve(state, phase, number, head, batch, run_dir, thread, host_ready, *, s
                 raise ValueError('claim head differs from the CI-observed pushed head')
     elif prior and prior['status'] not in ('queued', 'analyzed'):
         raise ValueError(f'analysis not allowed while batch is {prior["status"]}')
-    record = state['batches'].setdefault(key, dict(copy.deepcopy(BATCH_DEFAULTS), number=number,
+    record = state['batches'].setdefault(key, dict(copy.deepcopy(BATCH_DEFAULTS), **identity,
                                                    feedback_batch=batch, head=head, status='queued'))
     if phase == 'fix':
         record['fix_rounds'] += 1
     token = uuid.uuid4().hex
-    state['jobs'][token] = dict(token=token, number=number, phase=phase, head=head, batch_key=key,
+    state['jobs'][token] = dict(token=token, **identity, phase=phase, head=head, batch_key=key,
         run_dir=str(run_dir), thread=thread, status='active', started_at=stamp())
     record['status'] = 'active'
     return token
@@ -416,21 +580,21 @@ def finish(state, token, outcome, cleanup):
     job.update(status='finished', finished_at=stamp())
 
 
-def require_idle(state, number):
-    if any(j['number'] == number for j in active_jobs(state)):
+def require_idle(state, repository, number):
+    if any(j['pr_key'] == pr_key(repository, number) for j in active_jobs(state)):
         raise ValueError('worker still active; retain reservation')
 
 
-def batch_record(state, number, batch):
-    record = state['batches'].get(f'{number}:{batch}')
+def batch_record(state, repository, number, batch):
+    record = state['batches'].get(batch_key(repository, number, batch))
     if not record:
         raise ValueError('unknown feedback batch')
     return record
 
 
-def observe_ci(state, number, batch, head, ci):
-    require_idle(state, number)
-    record = batch_record(state, number, batch)
+def observe_ci(state, number, batch, head, ci, *, repository=REPOSITORY):
+    require_idle(state, repository, number)
+    record = batch_record(state, repository, number, batch)
     if record['status'] != 'waiting_ci':
         raise ValueError(f'CI observation requires waiting_ci, batch is {record["status"]}')
     pending = record.get('ci') or {}
@@ -440,9 +604,9 @@ def observe_ci(state, number, batch, head, ci):
     record.update(ci=ci, status='ci_settled', updated_at=stamp())
 
 
-def handoff(state, number, batch, reason, kind=None):
-    require_idle(state, number)
-    record = batch_record(state, number, batch)
+def handoff(state, number, batch, reason, kind=None, *, repository=REPOSITORY):
+    require_idle(state, repository, number)
+    record = batch_record(state, repository, number, batch)
     if record['status'] in TERMINAL:
         raise ValueError(f'batch already terminal ({record["status"]})')
     if not reason.strip():
@@ -451,9 +615,9 @@ def handoff(state, number, batch, reason, kind=None):
     record.update(status='handoff', handoff_reason=reason, handoff_kind=resolved_kind, updated_at=stamp())
 
 
-def complete(state, number, batch, entry, settled):
-    require_idle(state, number)
-    record = batch_record(state, number, batch)
+def complete(state, number, batch, entry, settled, *, repository=REPOSITORY):
+    require_idle(state, repository, number)
+    record = batch_record(state, repository, number, batch)
     ci = record.get('ci') or {}
     if record['status'] == 'ci_settled':
         if ci.get('state') != 'passed' or ci.get('head') != record['head']:
@@ -505,7 +669,7 @@ def digest(state, day=None):
         reservations = [j for j in jobs if j.get('status') == 'active']
     else:
         prs, skips, reservations = all_prs, all_skips, jobs
-    payload = {'schema_version': 1, 'generated_at': stamp(), 'repository': REPOSITORY,
+    payload = {'schema_version': 2, 'generated_at': stamp(),
                'prs': prs, 'handoffs_by_kind': handoffs_grouped(prs),
                'reservations': reservations, 'skips': skips,
                'source': 'Recorded evidence; not a live CI refresh'}
@@ -517,7 +681,7 @@ def digest(state, day=None):
 def _pr_line(r):
     ci = r.get('ci') if isinstance(r.get('ci'), dict) else {}
     kind = f" [{r['handoff_kind']}]" if r.get('status') == 'handoff' and r.get('handoff_kind') else ''
-    return (f"- #{r.get('number')}: {r.get('status')}{kind}; rounds {r.get('fix_rounds')}/2; "
+    return (f"- {r.get('pr_key')}: {r.get('status')}{kind}; rounds {r.get('fix_rounds')}/2; "
             f"CI {ci.get('state')} {(ci.get('head') or '')[:8]}; {r.get('handoff_reason') or ''}").rstrip()
 
 
@@ -542,9 +706,16 @@ def digest_markdown(data):
         lines.append('')
     for j in data.get('reservations', []):
         if j.get('status') == 'active':
-            lines.append(f"- Active {j.get('phase')} #{j.get('number')} thread {j.get('thread')} token {j.get('token')}")
-    for s in data.get('skips', [])[-20:]:
-        lines.append(f"- Skip: {s.get('url') or s.get('command') or ''} {s.get('reason')}".rstrip())
+            lines.append(f"- Active {j.get('phase')} {j.get('pr_key')} thread {j.get('thread')} token {j.get('token')}")
+    skips = data.get('skips', [])
+    attention = [s for s in skips if s.get('status') == 'needs_attention']
+    if attention:
+        lines.extend(['', '## Checkout needs attention', ''])
+        lines.extend(f"- {s['ping']}" for s in attention)
+    other_skips = [s for s in skips if s.get('status') != 'needs_attention']
+    for s in other_skips[-20:]:
+        label = s.get('pr_key') or s.get('url') or s.get('command') or ''
+        lines.append(f"- Skip: {label} {s.get('reason')}".rstrip())
     return '\n'.join(lines).rstrip() + '\n'
 
 
@@ -576,15 +747,123 @@ def try_export_today(root, state):
         pass
 
 
+def skip_row(url, reason, **details):
+    return {**pr_fields(*url_identity(url)), 'url': url, 'reason': reason, **details}
+
+
+def discover_feedback(args, collector, repositories, excluded):
+    """Scope metadata first so excluded PRs never reach individual collection."""
+    candidates, skipped = {}, []
+    inventory = collector.discover(LOGIN, repositories) if repositories else []
+    for pr in inventory:
+        repository, number = url_identity(pr['url'])
+        if repository not in repositories or (args.number is not None and number != args.number):
+            continue
+        if pr_key(repository, number) in excluded:
+            skipped.append(skip_row(pr['url'], EXCLUSION_REASON))
+        else:
+            candidates[pr['url'].casefold()] = pr['url']
+
+    report = {'viewer': LOGIN, 'scanned': 0, 'matches': [], 'excluded': [], 'complete': True}
+    if candidates:
+        with tempfile.TemporaryDirectory() as directory:
+            raw = Path(directory)/'discovery.json'
+            command = [sys.executable, str(args.respond_all/'scripts/collect_feedback.py'), '--out', str(raw)]
+            for url in candidates.values():
+                command.extend(['--pr', url])
+            subprocess.run(command, check=True)
+            report = json.loads(raw.read_text())
+        if not report.get('complete'):
+            raise ValueError('incomplete discovery')
+        if any(match['url'].casefold() not in candidates for match in report['matches']):
+            raise ValueError('collector returned a PR outside the scoped discovery')
+    save(args.state/'discovery.json', report)
+    return report, skipped
+
+
+def record_plan(args, planned, skipped):
+    with locked(args.state) as state:
+        excluded = exclusions(args.state, state, args.review_skip_prs)
+        remaining = []
+        for row, is_hold in planned:
+            identity = pr_fields(row['repository'], row['number'])
+            key = batch_key(row['repository'], row['number'], row['feedback_batch'])
+            existing = state['batches'].get(key)
+            if row['pr_key'] in excluded:
+                reason = EXCLUSION_REASON
+            elif existing:
+                status = existing.get('status', 'recorded')
+                reason = (f'unchanged feedback batch; already {status}' if is_hold or status in TERMINAL
+                          else 'unchanged feedback batch; resume saved run')
+            elif is_hold:
+                state['batches'][key] = dict(
+                    copy.deepcopy(BATCH_DEFAULTS), **identity,
+                    feedback_batch=row['feedback_batch'], head=row['headSha'], status='handoff',
+                    handoff_reason=HOLD_REASON, handoff_kind='external_hold', updated_at=stamp(),
+                )
+                reason = HOLD_REASON
+                try_export_today(args.state, state)
+            else:
+                remaining.append(row)
+                continue
+            skipped.append(skip_row(row['url'], reason, head=row['headSha']))
+        add_skips(state, ({**s, 'at': stamp(), 'command': 'plan'} for s in skipped), dedupe=True)
+    return remaining
+
+
+def plan(args, collector, history, checkout_map, repository):
+    repositories = [repository] if repository else [repo for repo in checkout_map if repo in DEFAULT_CHECKOUTS]
+    if repository:
+        require_mapped(repository, checkout_map)
+    excluded = exclusions(args.state, read_state(args.state), args.review_skip_prs)
+    discovery, skipped = discover_feedback(args, collector, repositories, excluded)
+    # History is replaced atomically. Planning only needs a coherent read.
+    filtered, dropped = history.filter_discovery(discovery, history.read_state(history.state_dir()))
+    skipped.extend(skip_row(row['url'], row['reason']) for row in dropped)
+    planned, checkouts = [], {}
+    excluded = exclusions(args.state, read_state(args.state), args.review_skip_prs)
+    for match in filtered['matches']:
+        repo, number = url_identity(match['url'])
+        identity = pr_fields(repo, number)
+        if identity['pr_key'] in excluded:
+            skipped.append(skip_row(match['url'], EXCLUSION_REASON))
+            continue
+        try:
+            pr, requests = snapshot(number, match['untouched'], repository=repo, checkout_map=checkout_map)
+            if repo not in checkouts:
+                checkouts[repo] = resolve_checkout(repo, checkout_map)
+            checkout, error = checkouts[repo]
+            if error:
+                skipped.append(skip_row(match['url'], error, status='needs_attention',
+                                        ping=f"{identity['pr_key']} requires a local checkout. {error}."))
+                continue
+            row = {**match, **identity, 'feedback_batch': batch_id(match['untouched']),
+                   'headSha': pr['head']['sha'], 'checkout': checkout}
+            planned.append((row, is_signoff_hold(match['untouched'], requests)))
+        except ValueError as exc:
+            skipped.append(skip_row(match['url'], str(exc)))
+    remaining = record_plan(args, planned, skipped)
+    save(args.output, {**filtered, 'matches': remaining, 'skips': skipped})
+    return {'selection': str(args.output), 'count': len(remaining)}
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument('--respond-all', type=Path, default=ROOT.parent/'respond-all')
     parser.add_argument('--respond', type=Path, default=ROOT.parent/'respond')
     parser.add_argument('--state', type=Path, default=DEFAULT_STATE)
+    parser.add_argument('--repos-config', type=Path, help='Override the shared review-queue repository map')
+    parser.add_argument('--review-skip-prs', type=Path, help='Override the read-only review-queue skip policy')
     sub = parser.add_subparsers(dest='command', required=True)
     p = sub.add_parser('plan'); p.add_argument('--output', type=Path, required=True)
-    p = sub.add_parser('claim'); p.add_argument('--phase', choices=['analysis', 'fix'], required=True)
-    p.add_argument('--number', type=int, required=True); p.add_argument('--batch', required=True)
+    p.add_argument('--repo', metavar='OWNER/REPO', help='Restrict to one mapped repository (default: all mapped repos)')
+    p.add_argument('--number', type=int, metavar='N', help='Restrict to this PR number in the selected repositories')
+    per_pr = argparse.ArgumentParser(add_help=False)
+    per_pr.add_argument('--repo', metavar='OWNER/REPO', default=REPOSITORY,
+                        help=f'Repository of this PR (default: {REPOSITORY})')
+    per_pr.add_argument('--number', type=int, required=True)
+    per_pr.add_argument('--batch', required=True)
+    p = sub.add_parser('claim', parents=[per_pr]); p.add_argument('--phase', choices=['analysis', 'fix'], required=True)
     p.add_argument('--head', required=True); p.add_argument('--run-dir', type=Path, required=True)
     p.add_argument('--thread', required=True); p.add_argument('--host-ready', action='store_true')
     p = sub.add_parser('guard'); p.add_argument('--token', required=True); p.add_argument('--head', required=True)
@@ -592,21 +871,25 @@ def main(argv=None):
                    help='analysis/publication plan or snapshot file holding the original humanFeedbackSnapshot')
     p = sub.add_parser('finish'); p.add_argument('--token', required=True)
     p.add_argument('--outcome', type=Path, required=True); p.add_argument('--cleanup-verified', action='store_true')
-    p = sub.add_parser('observe-ci')
-    p.add_argument('--number', type=int, required=True); p.add_argument('--batch', required=True)
+    p = sub.add_parser('observe-ci', parents=[per_pr])
     p.add_argument('--head', required=True); p.add_argument('--ci', type=Path, required=True)
-    p = sub.add_parser('complete')
-    p.add_argument('--number', type=int, required=True); p.add_argument('--batch', required=True)
+    p = sub.add_parser('complete', parents=[per_pr])
     p.add_argument('--run-dir', type=Path, required=True)
-    p = sub.add_parser('handoff')
-    p.add_argument('--number', type=int, required=True); p.add_argument('--batch', required=True)
+    p = sub.add_parser('handoff', parents=[per_pr])
     p.add_argument('--reason', required=True)
     p.add_argument('--kind', choices=HANDOFF_KINDS)
     d = sub.add_parser('digest').add_mutually_exclusive_group()
     d.add_argument('--date', type=date.fromisoformat)
     d.add_argument('--retry-pending', action='store_true')
     args = parser.parse_args(argv)
+    identity = {}
     try:
+        repository = normalize_repo(args.repo) if getattr(args, 'repo', None) is not None else None
+        number = getattr(args, 'number', None)
+        if number is not None and number < 1:
+            raise ValueError('PR number must be positive')
+        if repository and number:
+            identity = pr_fields(repository, number)
         if args.command == 'digest':
             with locked(args.state) as state:
                 if args.retry_pending:
@@ -627,19 +910,19 @@ def main(argv=None):
         if args.command == 'observe-ci':
             ci = json.loads(args.ci.read_text())
             with locked(args.state) as state:
-                observe_ci(state, args.number, args.batch, args.head, ci)
+                observe_ci(state, number, args.batch, args.head, ci, repository=repository)
                 try_export_today(args.state, state)
             return 0
         if args.command == 'handoff':
             with locked(args.state) as state:
-                handoff(state, args.number, args.batch, args.reason, args.kind)
+                handoff(state, number, args.batch, args.reason, args.kind, repository=repository)
                 try_export_today(args.state, state)
             return 0
         if args.command == 'complete':
             _, history, _ = companions(args.respond_all, args.respond)
-            entry = ledger_entry(history.ledger, args.run_dir, args.number, args.batch)
+            entry = ledger_entry(history.ledger, args.run_dir, number, args.batch, repository=repository)
             with locked(args.state) as state:
-                complete(state, args.number, args.batch, entry, history.settled)
+                complete(state, number, args.batch, entry, history.settled, repository=repository)
                 try_export_today(args.state, state)
             return 0
         if args.command == 'finish':
@@ -647,96 +930,64 @@ def main(argv=None):
             if not isinstance(outcome, dict):
                 raise ValueError('outcome must be a JSON object')
             with locked(args.state) as state:
+                job = state['jobs'].get(args.token)
+                if job:
+                    identity = pr_fields(job['repository'], job['number'])
                 finish(state, args.token, outcome, args.cleanup_verified)
                 try_export_today(args.state, state)
             return 0
+        checkout_map = load_checkout_map(args.repos_config)
         collector, history, snapshotter = companions(args.respond_all, args.respond)
         if api('user').get('login', '').casefold() != LOGIN:
             raise ValueError('authenticated account must be alchambron')
         if args.command == 'plan':
-            raw = args.state/'discovery.json'; raw.parent.mkdir(parents=True, exist_ok=True)
-            subprocess.run([sys.executable, str(args.respond_all/'scripts/collect_feedback.py'),
-                            '--repo', REPOSITORY, '--out', str(raw)], check=True)
-            discovery = json.loads(raw.read_text())
-            if not discovery.get('complete'):
-                raise ValueError('incomplete discovery')
-            with history.locked() as directory:
-                filtered, dropped = history.filter_discovery(discovery, history.read_state(directory))
-            selected, skipped, holds = [], list(dropped), []
-            for match in filtered['matches']:
-                try:
-                    pr, requests = snapshot(match['number'], match['untouched'])
-                    entry = {**match, 'feedback_batch': batch_id(match['untouched']),
-                             'headSha': pr['head']['sha']}
-                    if is_signoff_hold(match['untouched'], requests):
-                        holds.append(entry)
-                    else:
-                        selected.append(entry)
-                except ValueError as exc:
-                    skipped.append({'url': match['url'], 'reason': str(exc)})
-            with locked(args.state) as state:
-                for row in holds:
-                    key = f"{row['number']}:{row['feedback_batch']}"
-                    if key not in state['batches']:
-                        state['batches'][key] = dict(
-                            copy.deepcopy(BATCH_DEFAULTS), number=row['number'],
-                            feedback_batch=row['feedback_batch'], head=row['headSha'],
-                            status='handoff', handoff_reason=HOLD_REASON, handoff_kind='external_hold',
-                            updated_at=stamp(),
-                        )
-                        skipped.append({'url': row['url'], 'reason': HOLD_REASON, 'head': row['headSha']})
-                        try_export_today(args.state, state)
-                    else:
-                        existing = state['batches'][key]
-                        skipped.append({'url': row['url'],
-                                        'reason': f"unchanged feedback batch; already {existing.get('status', 'recorded')}",
-                                        'head': row['headSha']})
-                remaining = []
-                for row in selected:
-                    key = f"{row['number']}:{row['feedback_batch']}"
-                    if key in state['batches']:
-                        existing = state['batches'][key]
-                        reason = (f"unchanged feedback batch; already {existing.get('status')}"
-                                  if existing.get('status') in TERMINAL
-                                  else 'unchanged feedback batch; resume saved run')
-                        skipped.append({'url': row['url'], 'reason': reason, 'head': row['headSha']})
-                    else:
-                        remaining.append(row)
-                add_skips(state, ({**s, 'at': stamp(), 'command': 'plan'} for s in skipped), dedupe=True)
-            save(args.output, {**filtered, 'matches': remaining, 'skips': skipped})
-            print(json.dumps({'selection': str(args.output), 'count': len(remaining)})); return 0
+            print(json.dumps(plan(args, collector, history, checkout_map, repository))); return 0
         if args.command == 'claim':
             if not args.host_ready:
                 raise ValueError('Mac busy, offline or status unknown')
-            entry = ledger_entry(history.ledger, args.run_dir, args.number, args.batch)
-            pr, _ = snapshot(args.number, entry['untouched'])
+            require_mapped(repository, checkout_map)
+            require_not_excluded(args.state, read_state(args.state), args.review_skip_prs, repository, number)
+            _, error = resolve_checkout(repository, checkout_map)
+            if error:
+                raise ValueError(error)
+            entry = ledger_entry(history.ledger, args.run_dir, number, args.batch, repository=repository)
+            pr, _ = snapshot(number, entry['untouched'], repository=repository, checkout_map=checkout_map)
             if pr['head']['sha'] != args.head:
                 raise ValueError('head moved; refresh analysis')
             with locked(args.state) as state:
-                token = reserve(state, args.phase, args.number, args.head, args.batch,
-                                args.run_dir.resolve(), args.thread, args.host_ready, state_root=args.state)
+                require_not_excluded(args.state, state, args.review_skip_prs, repository, number)
+                token = reserve(state, args.phase, number, args.head, args.batch, args.run_dir.resolve(),
+                                args.thread, args.host_ready, state_root=args.state, repository=repository)
             print(json.dumps({'token': token})); return 0
         # guard: read the reservation, verify GitHub without holding the lock, then recheck.
-        with locked(args.state) as state:
-            job = copy.deepcopy(state['jobs'].get(args.token))
+        state = read_state(args.state)
+        job = state['jobs'].get(args.token)
+        if job:
+            repository, number = job['repository'], job['number']
+            identity = pr_fields(repository, number)
         if not job or job['status'] != 'active' or job['phase'] != 'fix':
             raise ValueError('mutation requires active fixer reservation')
+        require_not_excluded(args.state, state, args.review_skip_prs, repository, number)
         expected = frozen_snapshot(args.snapshot)
+        if url_identity(expected.get('url')) != (repository, number):
+            raise ValueError('frozen feedback snapshot belongs to a different PR')
         batch = job['batch_key'].split(':', 1)[1]
-        entry = ledger_entry(history.ledger, job['run_dir'], job['number'], batch)
-        pr, _ = snapshot(job['number'], entry['untouched'])
+        entry = ledger_entry(history.ledger, job['run_dir'], number, batch, repository=repository)
+        pr, _ = snapshot(number, entry['untouched'], repository=repository, checkout_map=checkout_map)
         if pr['head']['sha'] != args.head:
             raise ValueError('remote head moved; stop mutation')
-        if live_feedback(snapshotter, job['number']) != expected:
+        if live_feedback(snapshotter, number, repository=repository, url=expected['url']) != expected:
             raise ValueError('human feedback changed since analysis; stop mutation')
         with locked(args.state) as state:
+            require_not_excluded(args.state, state, args.review_skip_prs, repository, number)
             if state['jobs'].get(args.token) != job:
                 raise ValueError('reservation changed during guard; stop mutation')
         print(json.dumps({'eligible': True, 'head': args.head})); return 0
     except Exception as exc:
+        failure = {**identity, 'reason': str(exc)}
         with locked(args.state) as state:
-            add_skips(state, [{'at': stamp(), 'command': args.command, 'reason': str(exc)}])
-        print(json.dumps({'status': 'skipped', 'reason': str(exc)})); return 2
+            add_skips(state, [{**failure, 'at': stamp(), 'command': args.command}])
+        print(json.dumps({'status': 'skipped', **failure})); return 2
 
 
 if __name__ == '__main__':
