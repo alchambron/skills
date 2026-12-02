@@ -29,7 +29,7 @@ DEFAULT_CHECKOUTS = {
     'EnerZam/WebSynco_React_Native': '/Users/alchambron/Documents/Projects/WebSynco/WebSynco_React_Native',
 }
 SKIP_LIMIT = 200
-DEFAULT_MAX_CHANGES_REQUESTED_ROUNDS = 2
+DEFAULT_MAX_CHANGES_REQUESTED_ROUNDS = 4
 MAX_REVIEW_PAGES = 100
 REVIEW_ID_RE = re.compile(r'#pullrequestreview-([0-9]+)\Z', re.IGNORECASE)
 
