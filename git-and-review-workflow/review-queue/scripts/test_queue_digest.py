@@ -148,6 +148,8 @@ class QueueDigestTests(unittest.TestCase):
         url = f'https://github.com/{JOULE}/pull/1845'
         r1 = f'{url}#pullrequestreview-101'
         r2 = f'{url}#pullrequestreview-102'
+        r3 = f'{url}#pullrequestreview-103'
+        r4 = f'{url}#pullrequestreview-104'
         cap_skip = {
             'at': '2026-11-19T08:00:00+00:00',
             'command': 'plan',
@@ -157,15 +159,17 @@ class QueueDigestTests(unittest.TestCase):
             'url': url,
             'status': 'needs_attention',
             'ping_alexis': True,
-            'reason': 'automated review round cap reached (2/2 CHANGES_REQUESTED reviews by alchambron)',
-            'ping': f'{url} review-queue paused automated reviews after 2/2 CHANGES_REQUESTED rounds (2026-11-18 @ 11111111, 2026-11-19 @ 22222222); Alexis needs to review directly.',
+            'reason': 'automated review round cap reached (4/4 CHANGES_REQUESTED reviews by alchambron)',
+            'ping': f'{url} review-queue paused automated reviews after 4/4 CHANGES_REQUESTED rounds. Alexis needs to review directly.',
             'review_rounds': {
-                'count': 2,
-                'cap': 2,
+                'count': 4,
+                'cap': 4,
                 'cap_reached': True,
                 'rounds': [
-                    {'commit_id': '1' * 40, 'submitted_at': '2026-11-18T10:00:00Z', 'review_url': r1, 'summary': 'Fix formatter'},
-                    {'commit_id': '2' * 40, 'submitted_at': '2026-11-19T07:00:00Z', 'review_url': r2, 'summary': 'Float edge case'},
+                    {'commit_id': '1' * 40, 'submitted_at': '2026-11-16T10:00:00Z', 'review_url': r1, 'summary': 'Fix formatter'},
+                    {'commit_id': '2' * 40, 'submitted_at': '2026-11-17T07:00:00Z', 'review_url': r2, 'summary': 'Float edge case'},
+                    {'commit_id': '3' * 40, 'submitted_at': '2026-11-18T07:00:00Z', 'review_url': r3, 'summary': 'Rounding precision'},
+                    {'commit_id': '4' * 40, 'submitted_at': '2026-11-19T07:00:00Z', 'review_url': r4, 'summary': 'Negative values'},
                 ],
             },
         }
@@ -187,9 +191,9 @@ class QueueDigestTests(unittest.TestCase):
             banner, _ = markdown.split('## Recorded results')
             self.assertIn(f'{JOULE}#1846 review escalated, needs Alexis decision', banner)
             self.assertIn('## Needs attention', banner)
-            self.assertIn(f'<{url}> review-queue paused automated reviews after 2/2', banner)
-            self.assertIn(f'<{r1}>', banner)
-            self.assertIn(f'<{r2}>', banner)
+            self.assertIn(f'<{url}> review-queue paused automated reviews after 4/4', banner)
+            for review_url in (r1, r2, r3, r4):
+                self.assertIn(f'<{review_url}>', banner)
             self.assertIn('Fix formatter', banner)
 
 
