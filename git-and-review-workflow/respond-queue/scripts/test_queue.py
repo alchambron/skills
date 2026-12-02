@@ -1,5 +1,4 @@
 import contextlib
-import copy
 import importlib.util
 import io
 import json
@@ -20,24 +19,40 @@ snapshots = q.load('respond_queue_test_snapshot', SKILLS/'respond/scripts/feedba
 
 HEAD = 'a' * 40
 PUSHED = 'b' * 40
-URL = f'https://github.com/{q.REPOSITORY}/pull/1'
+WEB = 'EnerZam/WebSynco'
+UNMAPPED = 'EnerZam/Unmapped'
+
+
+def pr_url(repository, number):
+    return f'https://github.com/{repository}/pull/{number}'
+
+
+URL = pr_url(q.REPOSITORY, 1)
 REVIEW_URL = URL + '#pullrequestreview-11'
 DATE = '2026-01-01T00:00:00Z'
 
 
-def pull(number=1, ref='feat', base='work', author='alchambron', head_repo=q.REPOSITORY, sha=HEAD):
-    return {'number': number, 'state': 'open', 'user': {'login': author},
-            'head': {'sha': sha, 'ref': ref, 'repo': {'full_name': head_repo}},
-            'base': {'ref': base, 'repo': {'full_name': q.REPOSITORY, 'default_branch': 'main'}}}
+def pull(number=1, ref='feat', base='work', author='alchambron', head_repo=None, sha=HEAD,
+         *, repository=q.REPOSITORY, draft=False):
+    return {'number': number, 'state': 'open', 'draft': draft, 'user': {'login': author},
+            'head': {'sha': sha, 'ref': ref, 'repo': {'full_name': head_repo or repository}},
+            'base': {'ref': base, 'repo': {'full_name': repository, 'default_branch': 'main'}}}
 
 
-def review(state='CHANGES_REQUESTED', login='alice', number=11, date=DATE):
+def review(state='CHANGES_REQUESTED', login='alice', number=11, date=DATE, *, url=URL):
     return {'id': number, 'state': state, 'user': {'login': login, 'type': 'User'}, 'body': 'please fix',
-            'html_url': f'{URL}#pullrequestreview-{number}', 'submitted_at': date, 'commit_id': HEAD}
+            'html_url': f'{url}#pullrequestreview-{number}', 'submitted_at': date, 'commit_id': HEAD}
 
 
 TRIGGER = {'kind': 'CHANGES_REQUESTED', 'url': REVIEW_URL, 'date': DATE, 'author': 'alice'}
 BATCH = q.batch_id([TRIGGER])
+
+
+def match_for(repository=q.REPOSITORY, number=1):
+    url = pr_url(repository, number)
+    trigger = dict(TRIGGER, url=f'{url}#pullrequestreview-11')
+    return {'url': url, 'repository': repository, 'number': number,
+            'untouched': [trigger], 'feedback': trigger}
 
 
 class FakeGitHub:
@@ -45,20 +60,37 @@ class FakeGitHub:
         self.pr = pull()
         self.reviews = [review()]
         self.inventory = [self.pr]
+        self.other_prs = {}
+        self.requests = []
+
+    def add(self, repository, number=1):
+        self.other_prs[repository, number] = pull(number, ref=f'feat-{number}', repository=repository)
 
     def api(self, endpoint):
+        self.requests.append(endpoint)
         if endpoint == 'user':
             return {'login': 'alchambron'}
-        if endpoint.endswith('/pulls/1'):
+        if endpoint == f'repos/{q.REPOSITORY}/pulls/1':
             return self.pr
+        for (repo, number), pr in self.other_prs.items():
+            if endpoint == f'repos/{repo}/pulls/{number}':
+                return pr
         raise AssertionError(endpoint)
 
     def pages(self, endpoint):
-        if 'pulls?state=open' in endpoint:
+        self.requests.append(endpoint)
+        if endpoint == f'repos/{q.REPOSITORY}/pulls?state=open':
             return self.inventory
-        if endpoint.endswith('/reviews'):
+        if endpoint == f'repos/{q.REPOSITORY}/pulls/1/reviews':
             return self.reviews
-        if endpoint.endswith('/comments'):
+        for repo, number in self.other_prs:
+            if endpoint == f'repos/{repo}/pulls?state=open':
+                return [pr for (repository, _), pr in self.other_prs.items() if repository == repo]
+            if endpoint == f'repos/{repo}/pulls/{number}/reviews':
+                return [review(url=pr_url(repo, number))]
+        if endpoint in {f'repos/{repo}/{kind}/{number}/comments'
+                        for repo, number in [(q.REPOSITORY, 1), *self.other_prs]
+                        for kind in ('issues', 'pulls')}:
             return []
         raise AssertionError(endpoint)
 
@@ -82,9 +114,10 @@ class StateMachineTests(Contexts):
         self.state = {'jobs': {}, 'batches': {}, 'skips': []}
         self.root = Path(self.enter(tempfile.TemporaryDirectory()))/'respond-queue'
 
-    def claim(self, phase='analysis', number=1, batch='batch', head='head', host_ready=True):
+    def claim(self, phase='analysis', number=1, batch='batch', head='head', host_ready=True,
+              *, repository=q.REPOSITORY):
         return q.reserve(self.state, phase, number, head, batch, '/tmp/run', 'thread',
-                         host_ready, state_root=self.root)
+                         host_ready, state_root=self.root, repository=repository)
 
     def analyzed(self, number=1, batch='batch'):
         q.finish(self.state, self.claim('analysis', number, batch), {'status': 'analyzed'}, True)
@@ -94,7 +127,7 @@ class StateMachineTests(Contexts):
         token = self.claim('fix', number, batch)
         q.finish(self.state, token, {'status': 'waiting_ci', 'head': head, 'commits': [head],
                                      'ci': {'state': 'pending', 'head': head}}, True)
-        return self.state['batches'][f'{number}:{batch}']
+        return self.state['batches'][q.batch_key(q.REPOSITORY, number, batch)]
 
     def test_caps_and_duplicates(self):
         self.analyzed(4); self.analyzed(5)
@@ -103,6 +136,28 @@ class StateMachineTests(Contexts):
         with self.assertRaisesRegex(ValueError, 'reserved'): self.claim(number=1)
         self.claim('fix', 4)
         with self.assertRaisesRegex(ValueError, 'cap'): self.claim('fix', 5)
+
+    def test_same_pr_number_and_batch_do_not_collide_across_repositories(self):
+        joule = self.claim()
+        web = self.claim(repository=WEB)
+        self.assertEqual(self.state['jobs'][joule]['pr_key'], f'{q.REPOSITORY}#1')
+        self.assertEqual(self.state['jobs'][web]['pr_key'], f'{WEB}#1')
+        self.assertCountEqual(self.state['batches'], [f'{q.REPOSITORY}#1:batch', f'{WEB}#1:batch'])
+        with self.assertRaisesRegex(ValueError, 'reserved'):
+            self.claim(repository=WEB)
+        with self.assertRaisesRegex(ValueError, 'static resource cap'):
+            self.claim(number=2, repository=WEB)
+        q.finish(self.state, joule, {'status': 'analyzed'}, True)
+        q.finish(self.state, web, {'status': 'analyzed'}, True)
+        token = self.claim('fix')
+        with self.assertRaisesRegex(ValueError, 'live resource cap'):
+            self.claim('fix', repository=WEB)
+        q.finish(self.state, token, {'status': 'waiting_ci', 'head': HEAD, 'commits': [HEAD],
+                                     'ci': {'state': 'pending', 'head': HEAD}}, True)
+        self.claim('fix', repository=WEB)
+        q.observe_ci(self.state, 1, 'batch', HEAD, {'state': 'passed', 'head': HEAD})
+        self.assertEqual(self.state['batches'][q.batch_key(q.REPOSITORY, 1, 'batch')]['status'], 'ci_settled')
+        self.assertEqual(self.state['batches'][q.batch_key(WEB, 1, 'batch')]['status'], 'active')
 
     def test_host_unknown(self):
         with self.assertRaises(ValueError):
@@ -147,7 +202,8 @@ class StateMachineTests(Contexts):
     def test_cross_batch_gate(self):
         self.waiting(batch='first')
         self.analyzed(batch='second')
-        with self.assertRaisesRegex(ValueError, 'CI pending for 1:first'): self.claim('fix', batch='second')
+        with self.assertRaisesRegex(ValueError, f'CI pending for {q.REPOSITORY}#1:first'):
+            self.claim('fix', batch='second')
         q.observe_ci(self.state, 1, 'first', HEAD, {'state': 'failed', 'head': HEAD})
         self.claim('fix', batch='second', head=HEAD)
 
@@ -294,10 +350,23 @@ class CliTests(Contexts):
     def setUp(self):
         self.root = Path(self.enter(tempfile.TemporaryDirectory()))
         self.state = self.root/'state'
+        self.review_root = self.root/'review-queue'
+        self.review_skip = self.review_root/'skip-prs.json'
+        self.repos_config = self.review_root/'repos.json'
+        self.checkouts = {}
+        for repository in (q.REPOSITORY, WEB):
+            checkout = self.root/repository.split('/')[1]
+            subprocess.run(['git', 'init', '--quiet', str(checkout)], check=True)
+            subprocess.run(['git', '-C', str(checkout), 'remote', 'add', 'origin',
+                            f'https://github.com/{repository}.git'], check=True)
+            self.checkouts[repository] = str(checkout.resolve())
+        q.save(self.repos_config, {'repositories': self.checkouts})
+        self.enter(mock.patch.object(q, 'REVIEW_STATE', self.review_root))
         self.github = FakeGitHub()
         self.enter(mock.patch.object(q, 'api', self.github.api))
         self.enter(mock.patch.object(q, 'pages', self.github.pages))
-        self.enter(mock.patch.dict(os.environ, {'RESPOND_STATE_DIR': str(self.root/'history')}))
+        self.enter(mock.patch.dict(os.environ, {'RESPOND_STATE_DIR': str(self.root/'history'),
+                                               'REVIEW_QUEUE_REPOS_CONFIG': str(self.repos_config)}))
         self.run_dir = ledger.init(self.root/'runs')
         ledger.apply(self.run_dir, [{'pr': URL, 'create': {'repository': q.REPOSITORY, 'number': 1,
                                                            'headSha': HEAD, 'untouched': [TRIGGER]}}])
@@ -305,9 +374,11 @@ class CliTests(Contexts):
         self.snapshot.write_text(json.dumps({'humanFeedbackSnapshot': snapshots.build_snapshot(
             URL, 'alchambron', [], [], self.github.reviews)}))
 
-    def claim(self, phase='analysis', head=HEAD, ready=True, batch=BATCH):
-        args = ['--state', str(self.state), 'claim', '--phase', phase, '--number', '1', '--batch', batch,
+    def claim(self, phase='analysis', head=HEAD, ready=True, batch=BATCH, *, repository=None, number=1):
+        args = ['--state', str(self.state), 'claim', '--phase', phase, '--number', str(number), '--batch', batch,
                 '--head', head, '--run-dir', str(self.run_dir), '--thread', 't']
+        if repository:
+            args.extend(['--repo', repository])
         code, out = run(*args, *(['--host-ready'] if ready else []))
         return code, json.loads(out)
 
@@ -324,6 +395,13 @@ class CliTests(Contexts):
     def state_data(self):
         return json.loads((self.state/'state.json').read_text())
 
+    def add_ledger_pr(self, repository, number=1):
+        match = match_for(repository, number)
+        ledger.apply(self.run_dir, [{'pr': match['url'], 'create': {
+            'repository': repository, 'number': number, 'headSha': HEAD, 'untouched': match['untouched'],
+        }}])
+        return q.batch_id(match['untouched'])
+
     def test_claim_failures_fail_closed(self):
         self.assertEqual(self.claim(ready=False)[0], 2)
         self.assertEqual(self.claim(head=PUSHED)[0], 2)
@@ -336,9 +414,7 @@ class CliTests(Contexts):
         self.assertEqual(len(self.state_data()['skips']), 5)
 
     def test_review_queue_reservations_gate_response_claims(self):
-        review_root = self.root/'review-queue'
-        review_root.mkdir()
-        jobs = review_root/'state.json'
+        jobs = self.review_root/'state.json'
         jobs.write_text(json.dumps({'jobs': {
             'parked': {'status': 'active', 'phase': 'waiting_live', 'number': 1},
         }}))
@@ -375,8 +451,7 @@ class CliTests(Contexts):
         self.assertIn('shared live resource cap', out['reason'])
 
     def test_malformed_review_queue_state_prevents_claim(self):
-        peer = self.root/'review-queue'
-        peer.mkdir()
+        peer = self.review_root
         for state in ('{', '{}', '{"jobs":{"token":{"status":"active","number":2,"phase":"unknown"}}}'):
             with self.subTest(state=state):
                 (peer/'state.json').write_text(state)
@@ -403,7 +478,7 @@ class CliTests(Contexts):
         self.assertEqual(self.guard(token, PUSHED)[0], 2)
         self.github.reviews.pop()
 
-        def finished_meanwhile(*_):
+        def finished_meanwhile(*_, **__):
             with q.locked(self.state) as state:
                 state['jobs'][token]['status'] = 'finished'
             return snapshots.build_snapshot(URL, 'alchambron', [], [], self.github.reviews)
@@ -417,6 +492,70 @@ class CliTests(Contexts):
         token = self.claim('fix')[1]['token']
         self.snapshot.write_text(json.dumps({'humanFeedbackSnapshot': None}))
         self.assertEqual(self.guard(token)[0], 2)
+
+    def test_claim_rejects_wrong_author_unmapped_base_mismatch_and_draft(self):
+        self.github.add(WEB)
+        batch = self.add_ledger_pr(WEB)
+        for pr, reason in ((pull(repository=WEB, author='other'), 'authored by alchambron'),
+                           (pull(repository=q.REPOSITORY), 'PR base repository'),
+                           (pull(repository=WEB, draft=True), 'non-draft')):
+            with self.subTest(pr=pr):
+                self.github.other_prs[WEB, 1] = pr
+                code, out = self.claim(repository=WEB, batch=batch)
+                self.assertEqual(code, 2, out)
+                self.assertEqual(out['pr_key'], f'{WEB}#1')
+                self.assertIn(reason, out['reason'])
+        self.github.requests.clear()
+        code, out = self.claim(repository=UNMAPPED, batch=batch)
+        self.assertEqual(code, 2, out)
+        self.assertIn('map', out['reason'])
+        self.assertFalse(any(endpoint.startswith(f'repos/{UNMAPPED}/') for endpoint in self.github.requests))
+        self.assertEqual(self.state_data()['jobs'], {})
+
+    def test_claim_rejects_mixed_author_stack_in_non_default_repository(self):
+        self.github.add(WEB)
+        self.github.other_prs[WEB, 2] = pull(2, ref='child', base='feat-1', author='other', repository=WEB)
+        batch = self.add_ledger_pr(WEB)
+        code, out = self.claim(repository=WEB, batch=batch)
+        self.assertEqual(code, 2, out)
+        self.assertIn('mixed or unknown stack ownership', out['reason'])
+        self.assertEqual(self.state_data()['jobs'], {})
+
+    def test_claim_and_guard_recheck_exclusions(self):
+        local_skip = self.state/'skip-prs.json'
+        q.save(local_skip, {'skip_prs': [1]})
+        code, out = self.claim()
+        self.assertEqual(code, 2)
+        self.assertIn('excluded', out['reason'])
+        self.assertFalse(any('/pulls/' in endpoint for endpoint in self.github.requests))
+        local_skip.unlink()
+        self.finish(self.claim()[1]['token'], {'status': 'analyzed'})
+        token = self.claim('fix')[1]['token']
+        self.assertEqual(self.guard(token)[0], 0)
+
+        q.save(self.review_skip, {'skip_prs': [f'{q.REPOSITORY.lower()}#1'], 'replaces_shared_state': True})
+        self.github.requests.clear()
+        code, out = self.guard(token)
+        self.assertEqual(code, 2)
+        self.assertIn('excluded', out)
+        self.assertFalse(any('/pulls/' in endpoint for endpoint in self.github.requests))
+        self.assertEqual(self.state_data()['jobs'][token]['status'], 'active')
+        self.assertEqual(self.finish(token, {'status': 'skipped', 'reason': 'Excluded'}), 0)
+
+    def test_guard_refuses_exclusion_added_during_live_feedback_check(self):
+        self.finish(self.claim()[1]['token'], {'status': 'analyzed'})
+        token = self.claim('fix')[1]['token']
+        original_live_feedback = q.live_feedback
+
+        def exclude_during_check(*args, **kwargs):
+            snapshot = original_live_feedback(*args, **kwargs)
+            q.save(self.review_skip, {'skip_prs': [f'{q.REPOSITORY}#1']})
+            return snapshot
+
+        with mock.patch.object(q, 'live_feedback', side_effect=exclude_during_check):
+            code, out = self.guard(token)
+        self.assertEqual(code, 2)
+        self.assertIn('excluded', out)
 
     def push_and_settle(self, ci_state):
         self.finish(self.claim()[1]['token'], {'status': 'analyzed'})
@@ -441,12 +580,12 @@ class CliTests(Contexts):
         ledger.apply(self.run_dir, [{'pr': URL, 'set': {'phase': 'done', 'status': 'completed'}},
                                     {'pr': URL, 'action': {'key': 'reply', 'status': 'verified'}}])
         self.assertEqual(self.complete(), 0)
-        self.assertEqual(self.state_data()['batches'][f'1:{BATCH}']['status'], 'completed')
+        self.assertEqual(self.state_data()['batches'][q.batch_key(q.REPOSITORY, 1, BATCH)]['status'], 'completed')
         self.assertEqual(self.complete(), 2)
         ci = self.root/'ci.json'
         self.assertEqual(run('--state', str(self.state), 'observe-ci', '--number', '1', '--batch', BATCH,
                              '--head', PUSHED, '--ci', str(ci))[0], 2)
-        self.assertEqual(self.state_data()['batches'][f'1:{BATCH}']['status'], 'completed')
+        self.assertEqual(self.state_data()['batches'][q.batch_key(q.REPOSITORY, 1, BATCH)]['status'], 'completed')
 
     def test_failed_or_missing_ci_cannot_complete(self):
         self.assertEqual(self.push_and_settle('failed'), 0)
@@ -465,6 +604,46 @@ class CliTests(Contexts):
         ledger.apply(self.run_dir, [{'pr': URL, 'set': {'phase': 'done', 'status': 'completed'}}])
         self.assertEqual(self.complete(), 0)
 
+    def test_repository_flags_scope_ci_completion_handoff_and_token_guard(self):
+        self.github.add(WEB)
+        batch = self.add_ledger_pr(WEB)
+        self.finish(self.claim()[1]['token'], {'status': 'analyzed'})
+        code, analysis = self.claim(repository=WEB, batch=batch)
+        self.assertEqual(code, 0, analysis)
+        self.finish(analysis['token'], {'status': 'analyzed'})
+        code, fix = self.claim('fix', repository=WEB.lower(), batch=batch)
+        self.assertEqual(code, 0, fix)
+        token = fix['token']
+        web_url = pr_url(WEB, 1)
+        self.snapshot.write_text(json.dumps(snapshots.build_snapshot(
+            web_url, 'alchambron', [], [], [review(url=web_url)])))
+        self.github.requests.clear()
+        self.assertEqual(self.guard(token)[0], 0)
+        self.assertIn(f'repos/{WEB}/issues/1/comments', self.github.requests)
+        self.assertFalse(any(endpoint.startswith(f'repos/{q.REPOSITORY}/') for endpoint in self.github.requests))
+        self.assertEqual(self.finish(token, {'status': 'waiting_ci', 'head': PUSHED, 'commits': [PUSHED],
+                                             'ci': {'state': 'pending', 'head': PUSHED}}), 0)
+        state_args = ['--state', str(self.state)]
+        ci = self.root/'web-ci.json'
+        q.save(ci, {'state': 'passed', 'head': PUSHED})
+        observe_args = ['observe-ci', '--number', '1', '--batch', batch, '--head', PUSHED, '--ci', str(ci)]
+        self.assertEqual(run(*state_args, *observe_args)[0], 2)
+        self.assertEqual(run(*state_args, *observe_args, '--repo', WEB)[0], 0)
+        ledger.apply(self.run_dir, [{'pr': web_url, 'set': {'currentHeadSha': PUSHED, 'phase': 'done',
+                                                             'status': 'completed'}}])
+        complete_args = ['complete', '--number', '1', '--batch', batch, '--run-dir', str(self.run_dir)]
+        self.assertEqual(run(*state_args, *complete_args)[0], 2)
+        self.assertEqual(run(*state_args, *complete_args, '--repo', WEB)[0], 0)
+        handoff_args = ['handoff', '--number', '1', '--batch', BATCH, '--reason', 'Owner decision']
+        self.assertEqual(run(*state_args, *handoff_args, '--repo', WEB)[0], 2)
+        self.assertEqual(run(*state_args, *handoff_args)[0], 0)
+        batches = self.state_data()['batches']
+        self.assertEqual(batches[q.batch_key(q.REPOSITORY, 1, BATCH)]['status'], 'handoff')
+        self.assertEqual(batches[q.batch_key(WEB, 1, batch)]['status'], 'completed')
+        digest = (self.state/'digest'/f'{q.digest_date(q.stamp())}.md').read_text()
+        self.assertIn(f'{q.REPOSITORY}#1', digest)
+        self.assertIn(f'{WEB}#1', digest)
+
     def test_lost_token_recovery_from_digest(self):
         self.claim()
         self.assertEqual(run('--state', str(self.state), 'digest')[0], 0)
@@ -474,16 +653,33 @@ class CliTests(Contexts):
         self.assertEqual(self.finish(token, {'status': 'analyzed'}, cleanup=False), 2)
         self.assertEqual(self.finish(token, {'status': 'analyzed'}), 0)
 
-    def plan(self, discovery):
-        def collector(command, check):
-            Path(command[command.index('--out') + 1]).write_text(json.dumps(discovery))
+    def plan(self, discovery, *flags, global_flags=()):
+        collector, history, snapshotter = q.companions(SKILLS/'respond-all', SKILLS/'respond')
+        inventory = [{'number': row['number'], 'url': row['url'], 'state': 'OPEN',
+                      'author': {'login': 'alchambron'}, 'reviewDecision': 'CHANGES_REQUESTED',
+                      'repository': {'nameWithOwner': row['repository']}} for row in discovery['matches']]
+        self.collection_urls = []
+        original_run = subprocess.run
+
+        def collect(command, **kwargs):
+            if Path(command[0]).name == 'git':
+                return original_run(command, **kwargs)
+            self.assertEqual(Path(command[1]).name, 'collect_feedback.py')
+            self.collection_urls = [command[i + 1] for i, arg in enumerate(command) if arg == '--pr']
+            report = {**discovery, 'matches': [row for row in discovery['matches']
+                                                if row['url'] in self.collection_urls]}
+            Path(command[command.index('--out') + 1]).write_text(json.dumps(report))
+
         output = self.root/'selection.json'
-        with mock.patch.object(q.subprocess, 'run', collector):
-            code, out = run('--state', str(self.state), 'plan', '--output', str(output))
+        with mock.patch.object(collector, 'discover', return_value=inventory) as metadata, \
+                mock.patch.object(q, 'companions', return_value=(collector, history, snapshotter)), \
+                mock.patch.object(q.subprocess, 'run', side_effect=collect):
+            code, out = run('--state', str(self.state), *global_flags, 'plan', '--output', str(output), *flags)
+        self.discovery_scope = metadata.call_args.args
         return code, json.loads(out), output
 
     def test_plan_selects_current_batches_and_skips_others(self):
-        match = {'url': URL, 'number': 1, 'untouched': [TRIGGER], 'feedback': TRIGGER}
+        match = match_for()
         self.assertEqual(self.plan({'complete': False, 'matches': [match]})[0], 2)
         code, out, output = self.plan({'complete': True, 'matches': [match]})
         self.assertEqual((code, out['count']), (0, 1))
@@ -499,13 +695,84 @@ class CliTests(Contexts):
         self.assertEqual(out['count'], 0)
         self.assertIn('no current', json.loads(output.read_text())['skips'][0]['reason'])
 
+    def test_plan_discovers_both_repositories_and_scopes_optional_filters(self):
+        self.github.add(WEB)
+        self.github.add(WEB, 2)
+        matches = [match_for(), match_for(WEB), match_for(WEB, 2)]
+        discovery = {'complete': True, 'matches': matches}
+        for flags, repos, keys in (
+            ((), {q.REPOSITORY, WEB}, [f'{q.REPOSITORY}#1', f'{WEB}#1', f'{WEB}#2']),
+            (('--number', '1'), {q.REPOSITORY, WEB}, [f'{q.REPOSITORY}#1', f'{WEB}#1']),
+            (('--repo', WEB.lower()), {WEB}, [f'{WEB}#1', f'{WEB}#2']),
+            (('--repo', WEB, '--number', '2'), {WEB}, [f'{WEB}#2']),
+        ):
+            with self.subTest(flags=flags):
+                code, out, output = self.plan(discovery, *flags)
+                self.assertEqual((code, out.get('count')), (0, len(keys)), out)
+                self.assertEqual({repo.casefold() for repo in self.discovery_scope[1]},
+                                 {repo.casefold() for repo in repos})
+                rows = json.loads(output.read_text())['matches']
+                self.assertCountEqual([row['pr_key'] for row in rows], keys)
+                for row in rows:
+                    self.assertEqual(row['checkout'], self.checkouts[row['repository']])
+                self.assertCountEqual(self.collection_urls, [row['url'] for row in rows])
+
+    def test_unflagged_plan_uses_defaults_with_only_joulemv_checkout(self):
+        self.repos_config.unlink()
+        defaults = {q.REPOSITORY: self.checkouts[q.REPOSITORY], WEB: str(self.root/'absent')}
+        self.github.add(WEB)
+        with mock.patch.object(q, 'DEFAULT_CHECKOUTS', defaults), mock.patch.dict(os.environ):
+            os.environ.pop('REVIEW_QUEUE_REPOS_CONFIG')
+            code, out, output = self.plan({'complete': True, 'matches': [match_for(), match_for(WEB)]})
+        self.assertEqual((code, out.get('count')), (0, 1), out)
+        row, = json.loads(output.read_text())['matches']
+        self.assertEqual(row['url'], URL)
+        self.assertEqual(row['checkout'], self.checkouts[q.REPOSITORY])
+
+    def test_plan_logs_missing_or_non_git_checkouts_and_keeps_available_repo(self):
+        self.github.add(WEB)
+        for path in (self.root/'absent', self.root/'non-git'):
+            with self.subTest(path=path):
+                if path.name == 'non-git':
+                    path.mkdir()
+                q.save(self.repos_config, {'repositories': {**self.checkouts, WEB: str(path)}})
+                code, out, output = self.plan({'complete': True, 'matches': [match_for(), match_for(WEB)]})
+                self.assertEqual((code, out.get('count')), (0, 1), out)
+                selection = json.loads(output.read_text())
+                self.assertEqual([row['url'] for row in selection['matches']], [URL])
+                row, = selection['skips']
+                self.assertEqual(row['status'], 'needs_attention')
+                self.assertEqual(row['pr_key'], f'{WEB}#1')
+                self.assertIn(f'{WEB}#1', row['ping'])
+                self.assertIn(str(path), row['reason'])
+                recorded = self.state_data()['skips'][-1]
+                self.assertEqual((recorded['pr_key'], recorded['reason']), (row['pr_key'], row['reason']))
+
+    def test_plan_unions_all_skip_sources_before_per_pr_fetch(self):
+        self.github.add(WEB)
+        q.save(self.state/'state.json', {'schema_version': 1, 'skip_prs': [1]})
+        q.save(self.state/'skip-prs.json', {'skip_prs': [f'{q.REPOSITORY}#2']})
+        override = self.root/'other-policy.json'
+        q.save(override, {'skip_prs': [f'{q.REPOSITORY.lower()}#3'], 'replaces_shared_state': True})
+        q.save(self.review_skip, {'skip_prs': [f'{WEB}#1']})
+        discovery = {'complete': True, 'matches': [match_for(number=n) for n in (1, 2, 3)] + [match_for(WEB)]}
+        code, out, output = self.plan(discovery, global_flags=('--review-skip-prs', str(override)))
+        self.assertEqual((code, out.get('count')), (0, 1), out)
+        self.assertEqual(self.collection_urls, [pr_url(WEB, 1)])
+        self.assertFalse(any(endpoint.startswith(f'repos/{q.REPOSITORY}/') for endpoint in self.github.requests))
+        rows = json.loads(output.read_text())['skips']
+        self.assertCountEqual([row['pr_key'] for row in rows], [f'{q.REPOSITORY}#{n}' for n in (1, 2, 3)])
+        self.assertTrue(all('excluded' in row['reason'] for row in rows))
+        self.assertEqual(self.state_data()['skip_prs'], [1])
+        self.assertEqual(json.loads(self.review_skip.read_text()), {'skip_prs': [f'{WEB}#1']})
+
     def test_signoff_hold_records_handoff_and_plan_dedupes_hourly_skips(self):
         hold_body = "Approved from my side. I'm setting this to Request changes because it touches `src/main/sql/update-tenant.sql`."
         self.github.reviews = [dict(review(), body=hold_body)]
-        match = {'url': URL, 'number': 1, 'untouched': [TRIGGER], 'feedback': TRIGGER}
+        match = match_for()
         code, out, output = self.plan({'complete': True, 'matches': [match]})
         self.assertEqual((code, out['count']), (0, 0))
-        record = self.state_data()['batches'][f'1:{BATCH}']
+        record = self.state_data()['batches'][q.batch_key(q.REPOSITORY, 1, BATCH)]
         self.assertEqual(record['status'], 'handoff')
         self.assertEqual(record['fix_rounds'], 0)
         self.assertIn('sign-off hold', record['handoff_reason'].lower())
@@ -559,7 +826,7 @@ class CliTests(Contexts):
                           '--reason', 'Actions spending limit blocked CI')
         self.assertEqual(code, 0)
         st = self.state_data()
-        self.assertEqual(st['batches'][f'1:{BATCH}']['handoff_kind'], 'infra_blocked')
+        self.assertEqual(st['batches'][q.batch_key(q.REPOSITORY, 1, BATCH)]['handoff_kind'], 'infra_blocked')
         self.assertEqual(len(st['pending_digest_dates']), 1)
 
         code, out = run('--state', str(self.state), 'digest', '--retry-pending')
@@ -575,7 +842,7 @@ class CliTests(Contexts):
     def test_digest_mixed_schema_atomic_and_bounded(self):
         self.state.mkdir()
         legacy = {'schema_version': 1,
-                  'jobs': {'oldtoken': {'number': 7, 'phase': 'fix', 'status': 'active'}},
+                  'jobs': {'oldtoken': {'number': 7, 'phase': 'fix', 'status': 'active', 'batch_key': '7:x'}},
                   'batches': {'7:x': {'number': 7, 'status': 'waiting_ci', 'ci': {'state': 'pending'}}},
                   'skips': ['plain string'] + [{'reason': str(i)} for i in range(300)]}
         (self.state/'state.json').write_text(json.dumps(legacy))
@@ -587,10 +854,39 @@ class CliTests(Contexts):
         self.assertEqual(len(data['skips']), q.SKIP_LIMIT)
         self.assertEqual(len(self.state_data()['skips']), q.SKIP_LIMIT)
         self.assertIn('token oldtoken', (self.state/'digest.md').read_text())
+        self.assertIn(f'{q.REPOSITORY}#7', (self.state/'digest.md').read_text())
         self.assertEqual([p.name for p in self.state.iterdir() if p.name.startswith('.')], [])
+        migrated = self.state_data()
+        self.assertEqual(migrated['schema_version'], 2)
+        self.assertEqual(migrated['jobs']['oldtoken']['repository'], q.REPOSITORY)
+        self.assertEqual(migrated['jobs']['oldtoken']['pr_key'], f'{q.REPOSITORY}#7')
+        self.assertEqual(migrated['jobs']['oldtoken']['batch_key'], f'{q.REPOSITORY}#7:x')
+        self.assertEqual(list(migrated['batches']), [f'{q.REPOSITORY}#7:x'])
+        self.assertEqual(migrated['batches'][f'{q.REPOSITORY}#7:x']['ci'], legacy['batches']['7:x']['ci'])
+        self.assertEqual(run('--state', str(self.state), 'digest')[0], 0)
+        self.assertEqual(self.state_data(), migrated)
         for _ in range(3):
             self.claim(ready=False)
         self.assertEqual(len(self.state_data()['skips']), q.SKIP_LIMIT)
+
+    def test_legacy_active_token_and_fix_count_survive_migration(self):
+        token = 'previous-fixer'
+        q.save(self.state/'state.json', {
+            'schema_version': 1,
+            'jobs': {token: {'token': token, 'number': 1, 'phase': 'fix', 'head': HEAD, 'status': 'active',
+                             'batch_key': f'1:{BATCH}', 'run_dir': str(self.run_dir), 'thread': 'legacy-thread'}},
+            'batches': {f'1:{BATCH}': {**q.BATCH_DEFAULTS, 'number': 1, 'feedback_batch': BATCH,
+                                      'head': HEAD, 'fix_rounds': 1, 'status': 'active'}},
+        })
+        self.assertEqual(self.guard(token)[0], 0)
+        no_push = {'status': 'no_push', 'ci': {'state': 'not_required'}}
+        self.assertEqual(self.finish(token, no_push), 0)
+        second = self.claim('fix')[1]['token']
+        self.assertEqual(self.finish(second, no_push), 0)
+        code, out = self.claim('fix')
+        self.assertEqual(code, 2)
+        self.assertIn('two fix rounds', out['reason'])
+        self.assertEqual(self.state_data()['batches'][q.batch_key(q.REPOSITORY, 1, BATCH)]['fix_rounds'], 2)
 
     def test_digest_runs_offline(self):
         with mock.patch.object(q, 'api', side_effect=AssertionError('network')):
