@@ -40,6 +40,9 @@ DEFAULT_CHECKOUTS = {
 }
 REPO_NAMES = {repo.casefold(): repo for repo in DEFAULT_CHECKOUTS}
 INTEGRATION_BRANCHES = ('work',)
+REPOSITORY_INTEGRATION_BRANCHES = {
+    'EnerZam/EnerZam_UI_React': ('feat/joulemv-consumption',),
+}
 TERMINAL = ('completed', 'handoff', 'skipped')
 SETTLED_CI = ('passed', 'failed', 'missing')
 HANDOFF_KINDS = ('external_hold', 'infra_blocked', 'needs_decision')
@@ -332,7 +335,7 @@ def stack_members(pr, inventory=None):
     default = base_repo.get('default_branch')
     if not default:
         raise ValueError('unknown default branch; stack cannot be resolved')
-    blocked = {default, *INTEGRATION_BRANCHES}
+    blocked = {default, *INTEGRATION_BRANCHES, *REPOSITORY_INTEGRATION_BRANCHES.get(repository, ())}
     by_number = {p['number']: p for p in inventory}
     by_number[pr['number']] = pr
 
