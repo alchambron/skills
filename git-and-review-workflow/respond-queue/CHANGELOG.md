@@ -1,5 +1,9 @@
 # Changelog
 
+## 1.5.1
+
+- Treat `feat/joulemv-consumption` as an integration branch in `EnerZam/EnerZam_UI_React` so its open PR does not enter ownership checks for feature PRs targeting it. Mixed-author feature stacks remain excluded.
+
 ## 1.5.0
 
 - Discover eligible feedback across the five mapped EnerZam repositories and scope a sweep with `--repo` or `--number`. Workers use the target repository's mapped checkout. Missing or invalid checkouts surface in the plan and digest.

@@ -20,6 +20,8 @@ snapshots = q.load('respond_queue_test_snapshot', SKILLS/'respond/scripts/feedba
 HEAD = 'a' * 40
 PUSHED = 'b' * 40
 WEB = 'EnerZam/WebSynco'
+UI_REACT = 'EnerZam/EnerZam_UI_React'
+CONSUMPTION = 'feat/joulemv-consumption'
 UNMAPPED = 'EnerZam/Unmapped'
 
 
@@ -309,6 +311,11 @@ class StackTests(unittest.TestCase):
         main_head = pull(4, 'main', 'release', author='bob')
         sibling = pull(6, 'x', 'work')
         self.assertEqual(self.numbers(target, [target, fork_work, fork_feature, release, main_head, sibling]), [1])
+
+    def test_consumption_branch_is_a_feature_branch_outside_ui_react(self):
+        base_pr = pull(15, CONSUMPTION, 'main', author='arashj', repository=WEB)
+        target = pull(18, 'feat-navigator', CONSUMPTION, repository=WEB)
+        self.assertEqual(self.numbers(target, [base_pr, target]), [15, 18])
 
     def test_duplicate_head_is_ambiguous(self):
         target, duplicate = pull(1, 'a', 'work'), pull(2, 'a', 'release/x')
@@ -694,6 +701,30 @@ class CliTests(Contexts):
         code, out, output = self.plan({'complete': True, 'matches': [stale]})
         self.assertEqual(out['count'], 0)
         self.assertIn('no current', json.loads(output.read_text())['skips'][0]['reason'])
+
+    def test_plan_excludes_shared_ui_base_from_mixed_ownership_check(self):
+        checkout = self.root/'EnerZam_UI_React'
+        subprocess.run(['git', 'init', '--quiet', str(checkout)], check=True)
+        q.save(self.repos_config, {'repositories': {**self.checkouts, UI_REACT: str(checkout)}})
+        self.github.other_prs[UI_REACT, 15] = pull(
+            15, CONSUMPTION, 'main', author='arashj', repository=UI_REACT, draft=True)
+        self.github.other_prs[UI_REACT, 18] = pull(18, 'feat-navigator', CONSUMPTION, repository=UI_REACT)
+        discovery = {'complete': True, 'matches': [match_for(UI_REACT, 18)]}
+
+        code, out, output = self.plan(discovery, '--repo', UI_REACT, '--number', '18')
+        self.assertEqual(code, 0, out)
+        selection = json.loads(output.read_text())
+        self.assertEqual(len(selection['matches']), 1, selection['skips'])
+        row, = selection['matches']
+        self.assertEqual(row['pr_key'], f'{UI_REACT}#18')
+
+        self.github.other_prs[UI_REACT, 19] = pull(
+            19, 'feat-child', 'feat-navigator', author='arashj', repository=UI_REACT)
+        code, out, output = self.plan(discovery, '--repo', UI_REACT, '--number', '18')
+        self.assertEqual((code, out.get('count')), (0, 0), out)
+        skip, = json.loads(output.read_text())['skips']
+        self.assertEqual(skip['pr_key'], f'{UI_REACT}#18')
+        self.assertEqual(skip['reason'], 'mixed or unknown stack ownership')
 
     def test_plan_discovers_both_repositories_and_scopes_optional_filters(self):
         self.github.add(WEB)

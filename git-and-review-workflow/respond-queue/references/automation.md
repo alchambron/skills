@@ -4,7 +4,7 @@ This file documents triggers only. Installation creates no schedules, webhooks o
 
 Wake on a submitted **human CHANGES_REQUESTED** review of an open, non-draft PR authored by `alchambron` in a repository covered by the [standing authorization](../SKILL.md#standing-authorization-from-alexis). Run `plan --repo OWNER/REPO --number N --output FILE` for a named PR or omit both filters for a full sweep. Bot account types, `[bot]`, CodeRabbit and Copilot identities do not qualify. Use each human reviewer's latest decisive review (approved, changes requested or dismissed).
 
-Paginate live reviews and the entire connected open stack, including ancestors and descendants. Stacks link through head branches in the PR's base repository. Fork heads, `work` and the repository's default branch never link PRs. Mixed ownership, incomplete API evidence, and a branch heading multiple open PRs fail closed. Verify live eligibility before dispatch and every push, reply and re-request.
+Paginate live reviews and the entire connected open stack, including ancestors and descendants. Stacks link through head branches in the PR's base repository. Fork heads and integration branches never link PRs. Integration branches include `work`, the repository's default branch, and `feat/joulemv-consumption` in `EnerZam/EnerZam_UI_React`. Mixed ownership, incomplete API evidence, and a feature branch heading multiple open PRs fail closed. Verify live eligibility before dispatch and every push, reply and re-request.
 
 ## Repository checkouts
 
