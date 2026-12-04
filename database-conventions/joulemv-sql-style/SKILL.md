@@ -31,7 +31,7 @@ This skill adds style on top of the repository's policy. Read the policy first: 
 
 6. **Verify.**
    - `python3 "$SKILL_DIR/scripts/migration_versions.py" check` runs the repository's CI migration guard on the working-tree file against `origin/work` and every open PR. It must print `Migration versions checked`.
-   - `python3 "$SKILL_DIR/scripts/migration_versions.py" dry-run --schema t1` applies the file to the local database named in `.env` inside one transaction that ends in `ROLLBACK`, and refuses non-local hosts. It must exit 0. A failure inside a block this branch didn't add is reported, not fixed. When no local database answers, skip and say so.
+   - `python3 "$SKILL_DIR/scripts/migration_versions.py" dry-run --schema t1` applies the file to the local database named in `.env` inside one transaction that ends in `ROLLBACK`. It must exit 0. It refuses a non-local `DB_URL`, psql meta-commands, and any transaction control besides the file's own `START TRANSACTION` and final `COMMIT`. It still executes the file's SQL as the `.env` user, so run it only after step 4 has read every new block. A failure inside a block this branch didn't add is reported, not fixed. When no local database answers, skip and say so.
    - `git status --short` lists only the files the user approved.
 
    Pass `--exclude <PR number>` to `check`, `next` and `claims` when the output shows this branch's own PR was not excluded.
