@@ -144,13 +144,13 @@ class QueueDigestTests(unittest.TestCase):
             self.assertNotIn('draft PR', banner)
             self.assertIn('draft PR', details)
 
-    def test_round_cap_attention_and_escalated_review_render_above_results(self):
+    def test_loop_score_attention_and_escalated_review_render_above_results(self):
         url = f'https://github.com/{JOULE}/pull/1845'
-        r1 = f'{url}#pullrequestreview-101'
-        r2 = f'{url}#pullrequestreview-102'
-        r3 = f'{url}#pullrequestreview-103'
-        r4 = f'{url}#pullrequestreview-104'
-        cap_skip = {
+        reviews = [
+            {'review_url': f'{url}#pullrequestreview-{rid}', 'summary': 'Fix formatter'}
+            for rid in (101, 102)
+        ]
+        loop_skip = {
             'at': '2026-11-19T08:00:00+00:00',
             'command': 'plan',
             'repository': JOULE,
@@ -159,42 +159,40 @@ class QueueDigestTests(unittest.TestCase):
             'url': url,
             'status': 'needs_attention',
             'ping_alexis': True,
+            'reason': 'automated review loop score exceeds 75%',
+            'ping': f'{url} Alexis, please review this PR yourself. The automated review loop score is 80%.',
+            'review_rounds': {'count': 2, 'loop': {'score': .80}, 'rounds': reviews},
+        }
+        legacy_skip = {
+            **loop_skip,
             'reason': 'automated review round cap reached (4/4 CHANGES_REQUESTED reviews by alchambron)',
-            'ping': f'{url} review-queue paused automated reviews after 4/4 CHANGES_REQUESTED rounds. Alexis needs to review directly.',
-            'review_rounds': {
-                'count': 4,
-                'cap': 4,
-                'cap_reached': True,
-                'rounds': [
-                    {'commit_id': '1' * 40, 'submitted_at': '2026-11-16T10:00:00Z', 'review_url': r1, 'summary': 'Fix formatter'},
-                    {'commit_id': '2' * 40, 'submitted_at': '2026-11-17T07:00:00Z', 'review_url': r2, 'summary': 'Float edge case'},
-                    {'commit_id': '3' * 40, 'submitted_at': '2026-11-18T07:00:00Z', 'review_url': r3, 'summary': 'Rounding precision'},
-                    {'commit_id': '4' * 40, 'submitted_at': '2026-11-19T07:00:00Z', 'review_url': r4, 'summary': 'Negative values'},
-                ],
-            },
+            'ping': f'{url} review-queue paused automated reviews after 4/4 rounds',
         }
         state = {
             'jobs': {
                 'esc': recorded(
                     1846, '2026-11-19T08:05:00+00:00', verdict='issues', live='not_required',
                     publication='not_requested', ping_alexis=True,
-                    reason='Whack-a-mole pattern; fix at formatter boundary',
+                    reason='Whack-a-mole pattern at the formatter boundary',
                 ),
             },
-            'skips': [cap_skip],
+            'skips': [loop_skip, legacy_skip],
         }
         with TemporaryDirectory() as directory:
             target = export(Path(directory), state, DAY)
             data = json.loads(target.read_text())
             self.assertEqual(data['reviews'][0]['ping'], f'{JOULE}#1846 review escalated, needs Alexis decision')
+            self.assertEqual([loop_skip], data['skips'])
             markdown = target.with_suffix('.md').read_text()
             banner, _ = markdown.split('## Recorded results')
             self.assertIn(f'{JOULE}#1846 review escalated, needs Alexis decision', banner)
             self.assertIn('## Needs attention', banner)
-            self.assertIn(f'<{url}> review-queue paused automated reviews after 4/4', banner)
-            for review_url in (r1, r2, r3, r4):
-                self.assertIn(f'<{review_url}>', banner)
+            self.assertIn(f'<{url}> Alexis, please review this PR yourself.', banner)
+            for review in reviews:
+                self.assertIn(f"<{review['review_url']}>", banner)
             self.assertIn('Fix formatter', banner)
+            self.assertNotIn('4/4', markdown)
+            self.assertEqual([loop_skip, legacy_skip], state['skips'])
 
 
 if __name__ == '__main__':

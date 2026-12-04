@@ -3,7 +3,9 @@
 import argparse
 import copy
 import datetime as dt
+from fractions import Fraction
 import importlib.util
+from itertools import count
 import json
 import os
 from pathlib import Path
@@ -29,22 +31,8 @@ DEFAULT_CHECKOUTS = {
     'EnerZam/WebSynco_React_Native': '/Users/alchambron/Documents/Projects/WebSynco/WebSynco_React_Native',
 }
 SKIP_LIMIT = 200
-DEFAULT_MAX_CHANGES_REQUESTED_ROUNDS = 4
-MAX_REVIEW_PAGES = 100
+LOOP_THRESHOLD = Fraction(3, 4)
 REVIEW_ID_RE = re.compile(r'#pullrequestreview-([0-9]+)\Z', re.IGNORECASE)
-
-
-def resolve_max_rounds(value=None):
-    raw = value if value is not None else os.environ.get('REVIEW_QUEUE_MAX_ROUNDS')
-    if raw is None or raw == '':
-        return DEFAULT_MAX_CHANGES_REQUESTED_ROUNDS
-    try:
-        parsed = int(raw)
-    except (TypeError, ValueError) as exc:
-        raise ValueError(f'max rounds must be an integer >= 1, got {raw!r}') from exc
-    if parsed < 1:
-        raise ValueError(f'max rounds must be an integer >= 1, got {parsed!r}')
-    return parsed
 
 
 def _parse_iso_dt(value):
@@ -79,15 +67,18 @@ def _summarize_body(body, limit=120):
 def fetch_pr_reviews(api, repository, number):
     repo = normalize_repo(repository)
     endpoint = f'repos/{repo}/pulls/{int(number)}/reviews'
-    reviews = []
-    for page in range(1, MAX_REVIEW_PAGES + 1):
+    reviews, page_ends = [], set()
+    for page in count(1):
         payload = api.get(endpoint, {'per_page': 100, 'page': page})
         if not isinstance(payload, list) or any(not isinstance(item, dict) for item in payload):
             raise ValueError('incomplete GitHub PR reviews response')
         reviews.extend(payload)
         if len(payload) < 100:
             return reviews
-    raise ValueError('GitHub PR reviews pagination exceeded 100 pages')
+        last_id = payload[-1].get('id')
+        if last_id is None or last_id in page_ends:
+            raise ValueError('GitHub PR reviews pagination did not advance')
+        page_ends.add(last_id)
 
 
 def _review_id_from_url(url):
@@ -111,7 +102,7 @@ def _normalize_review_url(url):
 
 
 def count_changes_requested_rounds(github_reviews, state, key, login=LOGIN):
-    """Count CHANGES_REQUESTED and escalated review rounds by login across GitHub and durable queue state."""
+    """Collect published CHANGES_REQUESTED rounds after the latest approval."""
     reviewer = (login or LOGIN).casefold()
     own_reviews = [
         item for item in (github_reviews or [])
@@ -150,10 +141,7 @@ def count_changes_requested_rounds(github_reviews, state, key, login=LOGIN):
         and isinstance(job.get('result'), dict)
         and job['result'].get('status') == 'completed'
         and job['result'].get('verdict') == 'issues'
-        and (
-            job['result'].get('publication') == 'verified'
-            or (job['result'].get('publication') == 'not_requested' and bool(job['result'].get('ping_alexis')))
-        )
+        and job['result'].get('publication') == 'verified'
     ]
     local_jobs.sort(key=lambda job: str(job.get('finished_at') or job.get('started_at') or ''))
 
@@ -172,40 +160,28 @@ def count_changes_requested_rounds(github_reviews, state, key, login=LOGIN):
         if item.get('state') in ('CHANGES_REQUESTED', 'DISMISSED') and item.get('commit_id'):
             unmatched_excluded_commits.append(str(item['commit_id']).casefold())
 
-    seen_ids = set()
+    seen_ids = {}
     for r in github_rounds:
         if isinstance(r.get('id'), int) and not isinstance(r.get('id'), bool):
-            seen_ids.add(r['id'])
+            seen_ids[r['id']] = r
         rid = _review_id_from_url(r.get('review_url'))
         if rid is not None:
-            seen_ids.add(rid)
+            seen_ids[rid] = r
     seen_urls = {
-        _normalize_review_url(r['review_url'])
+        _normalize_review_url(r['review_url']): r
         for r in github_rounds if r.get('review_url')
     }
     unmatched_gh_commits = [
         str(r.get('commit_id') or '').casefold()
         for r in github_rounds if r.get('commit_id')
     ]
+    jobs_by_round = {}
     local_matching_count = 0
     local_extra_rounds = []
     for job in local_jobs:
         finished_at = job.get('finished_at')
         finished_dt = _parse_iso_dt(finished_at)
         result = job['result']
-        if result.get('publication') == 'not_requested':
-            if last_approved_dt is not None and finished_dt is not None and finished_dt <= last_approved_dt:
-                continue
-            local_matching_count += 1
-            local_extra_rounds.append({
-                'source': 'queue_escalation',
-                'id': None,
-                'commit_id': (job.get('pins') or {}).get('head'),
-                'submitted_at': finished_at,
-                'review_url': None,
-                'summary': _summarize_body(result.get('reason')),
-            })
-            continue
         url = str(result.get('review_url') or '').strip()
         rid = _review_id_from_url(url)
         norm_url = _normalize_review_url(url)
@@ -214,7 +190,9 @@ def count_changes_requested_rounds(github_reviews, state, key, login=LOGIN):
             if head and head in unmatched_excluded_commits:
                 unmatched_excluded_commits.remove(head)
             continue
-        if (rid is not None and rid in seen_ids) or (norm_url and norm_url in seen_urls):
+        existing = seen_ids.get(rid) or seen_urls.get(norm_url)
+        if existing is not None:
+            jobs_by_round.setdefault(id(existing), []).append(job)
             local_matching_count += 1
             if head and head in unmatched_gh_commits:
                 unmatched_gh_commits.remove(head)
@@ -227,26 +205,33 @@ def count_changes_requested_rounds(github_reviews, state, key, login=LOGIN):
             if head in unmatched_excluded_commits:
                 unmatched_excluded_commits.remove(head)
                 continue
-        if last_approved_dt is not None and finished_dt is not None and finished_dt <= last_approved_dt:
+        if last_approved_dt is not None and (finished_dt is None or finished_dt <= last_approved_dt):
             continue
         local_matching_count += 1
-        if rid is not None:
-            seen_ids.add(rid)
-        if norm_url:
-            seen_urls.add(norm_url)
-        local_extra_rounds.append({
+        round_entry = {
             'source': 'queue_state',
             'id': rid,
             'commit_id': (job.get('pins') or {}).get('head'),
             'submitted_at': finished_at,
             'review_url': url or None,
             'summary': _summarize_body(result.get('reason')),
-        })
+        }
+        if rid is not None:
+            seen_ids[rid] = round_entry
+        if norm_url:
+            seen_urls[norm_url] = round_entry
+        jobs_by_round[id(round_entry)] = [job]
+        local_extra_rounds.append(round_entry)
 
+    earliest = dt.datetime.min.replace(tzinfo=dt.timezone.utc)
     combined = sorted(
         github_rounds + local_extra_rounds,
-        key=lambda item: (str(item.get('submitted_at') or ''), int(item.get('id') or 0)),
+        key=lambda item: (_parse_iso_dt(item.get('submitted_at')) or earliest, int(item.get('id') or 0)),
     )
+    for round_entry in combined[-2:]:
+        reused = set().union(*(reused_thread_urls(job) for job in jobs_by_round.get(id(round_entry), [])))
+        if reused:
+            round_entry['reused_threads'] = sorted(reused)
     return {
         'count': len(combined),
         'github_count': len(github_rounds),
@@ -256,40 +241,107 @@ def count_changes_requested_rounds(github_reviews, state, key, login=LOGIN):
     }
 
 
-def format_round_cap_escalation(item, round_info, cap):
-    count = round_info['count']
-    rounds = round_info.get('rounds') or []
-    recent = rounds[-3:]
-    labels = []
-    for rnd in recent:
-        day = str(rnd.get('submitted_at') or '')[:10]
-        sha = str(rnd.get('commit_id') or '')[:8]
-        if day and sha:
-            labels.append(f'{day} @ {sha}')
-        elif sha:
-            labels.append(sha)
-        elif day:
-            labels.append(day)
-    if len(rounds) > len(recent):
-        labels.insert(0, f'+{len(rounds) - len(recent)} earlier')
-    brief = ', '.join(labels) if labels else 'prior rounds recorded'
-    reason = (
-        f'automated review round cap reached ({count}/{cap} CHANGES_REQUESTED reviews by {LOGIN}: '
-        f'{brief}); escalating to Alexis to prevent a review loop'
-    )
-    ping = (
-        f"{item['url']} review-queue paused automated reviews after {count}/{cap} CHANGES_REQUESTED "
-        f"rounds ({brief}); review directly, approve to reset, or re-plan with a higher --max-rounds."
-    )
-    payload = {
-        'count': count,
-        'cap': cap,
-        'cap_reached': True,
-        'github_count': round_info['github_count'],
-        'local_count': round_info['local_count'],
-        'rounds': rounds,
+def reused_thread_urls(job):
+    urls = job['result'].get('reused_threads')
+    if urls is None and job.get('run_dir'):
+        ledger = read_result(Path(job['run_dir']) / 'results.json', job)
+        if all(ledger.get(f'{side}_sha') == job['pins'][side] for side in ('head', 'base')):
+            publication = ledger.get('publication') or {}
+            if _normalize_review_url(publication.get('review_url')) == _normalize_review_url(job['result'].get('review_url')):
+                urls = publication.get('reused_threads')
+    return {_normalize_review_url(url) for url in urls or [] if isinstance(url, str) and url.strip()}
+
+
+def fetch_finding_threads(api, repository, number):
+    owner, name = repository.split('/')
+    query = """query($owner: String!, $name: String!, $number: Int!, $after: String) {
+      repository(owner: $owner, name: $name) { pullRequest(number: $number) {
+        reviewThreads(first: 100, after: $after) {
+          pageInfo { hasNextPage endCursor }
+          nodes { path isResolved comments(first: 1) {
+            nodes { body url pullRequestReview { databaseId } }
+          } }
+        }
+      } }
+    }"""
+    threads, cursor, seen = [], None, set()
+    while True:
+        data = api.graphql(query, {'owner': owner, 'name': name, 'number': number, 'after': cursor})
+        connection = data['repository']['pullRequest']['reviewThreads']
+        threads.extend(connection['nodes'])
+        page = connection['pageInfo']
+        if not page['hasNextPage']:
+            return threads
+        cursor = page['endCursor']
+        if not cursor or cursor in seen:
+            raise ValueError('review-thread cursor did not advance')
+        seen.add(cursor)
+
+
+def score_review_loop(rounds, head, threads):
+    repeat = unresolved = Fraction(0)
+    same_head = False
+    if len(rounds) >= 2:
+        previous, latest = rounds[-2:]
+        same_head = latest['commit_id'] == head
+        findings = [set(), set()]
+        open_findings = [set(), set()]
+        reused_urls = [set(r.get('reused_threads') or []) for r in (previous, latest)]
+        for thread in threads:
+            roots = thread['comments']['nodes']
+            if not roots:
+                continue
+            root, = roots
+            root_review = (root.get('pullRequestReview') or {}).get('databaseId')
+            url = _normalize_review_url(root['url'])
+            body = ' '.join(root['body'].split())
+            if not body:
+                continue
+            fingerprint = (thread['path'], body)
+            for idx, rnd in enumerate((previous, latest)):
+                if (root_review is not None and root_review == rnd['id']) or url in reused_urls[idx]:
+                    findings[idx].add(fingerprint)
+                    if thread['isResolved'] is False:
+                        open_findings[idx].add(fingerprint)
+        shared = findings[0] & findings[1]
+        if shared:
+            repeat = Fraction(len(shared), len(findings[0] | findings[1]))
+            unresolved = Fraction(len(open_findings[0] & open_findings[1]), len(shared))
+    score = (50 * repeat + 30 * unresolved + 20 * same_head) / 100
+    return {
+        'score': float(score),
+        'threshold': float(LOOP_THRESHOLD),
+        'repeated_findings': float(repeat),
+        'unresolved_repeats': float(unresolved),
+        'same_head': same_head,
+        'escalate': score > LOOP_THRESHOLD,
     }
-    return reason, ping, payload
+
+
+def review_loop_report(api, repository, number, head, github_reviews, state):
+    info = count_changes_requested_rounds(github_reviews, state, pr_key(repository, number))
+    threads = fetch_finding_threads(api, repository, number) if info['count'] >= 2 else []
+    info['loop'] = score_review_loop(info['rounds'], head, threads)
+    return info
+
+
+def loop_escalation(item, round_info):
+    percentage = f"{100 * round_info['loop']['score']:.6f}".rstrip('0').rstrip('.')
+    reason = 'automated review loop score exceeds 75%'
+    return {
+        **item,
+        'status': 'needs_attention',
+        'ping_alexis': True,
+        'reason': reason,
+        'ping': f"{item['url']} Alexis, please review this PR yourself. The automated review loop score is {percentage}%.",
+        'review_rounds': round_info,
+    }
+
+
+class ReviewLoopDetected(ValueError):
+    def __init__(self, row):
+        super().__init__(row['reason'])
+        self.row = row
 
 
 def normalize_repo(value):
@@ -860,8 +912,20 @@ def add_plan_skips(state, skipped):
     return added
 
 
-def plan_reviews(api, history, prior, state, number=None, repository=None, checkout_map=None, root=None, max_rounds=None):
-    cap = resolve_max_rounds(max_rounds)
+def record_skips(root, state, skipped):
+    added = add_plan_skips(state, skipped)
+    today = digest_date(now())
+    if added and today.isoformat() not in state['pending_digest_dates']:
+        state['pending_digest_dates'].append(today.isoformat())
+    save_state(root, state)
+    if added:
+        try:
+            export_digest(root, state, today)
+        except OSError:
+            pass
+
+
+def plan_reviews(api, history, prior, state, number=None, repository=None, checkout_map=None, root=None):
     selected, skipped, warnings = [], [], []
     prs, search_complete, inv_warnings, fetch_skips = inventory(api, number=number, repository=repository)
     warnings.extend(inv_warnings)
@@ -929,18 +993,14 @@ def plan_reviews(api, history, prior, state, number=None, repository=None, check
             warnings.append(f'{key}: failed to fetch PR review history: {exc}')
             skipped.append({**item, **revision, 'reason': 'failed to fetch PR review history'})
             continue
-        round_info = count_changes_requested_rounds(github_reviews, state, key)
-        if round_info['count'] >= cap:
-            reason, ping, review_rounds_payload = format_round_cap_escalation(item, round_info, cap)
-            skipped.append({
-                **item,
-                **revision,
-                'status': 'needs_attention',
-                'ping_alexis': True,
-                'reason': reason,
-                'ping': ping,
-                'review_rounds': review_rounds_payload,
-            })
+        try:
+            round_info = review_loop_report(api, repo, pr_number, revision['head'], github_reviews, state)
+        except Exception as exc:
+            warnings.append(f'{key}: failed to evaluate review loop: {exc}')
+            skipped.append({**item, **revision, 'reason': 'failed to evaluate review loop'})
+            continue
+        if round_info['loop']['escalate']:
+            skipped.append(loop_escalation({**item, **revision}, round_info))
             continue
         row = {
             **item,
@@ -952,16 +1012,7 @@ def plan_reviews(api, history, prior, state, number=None, repository=None, check
             'title': pr.get('title'),
             'updatedAt': pr.get('updated_at'),
             'createdAt': pr.get('created_at'),
-            'review_rounds': {
-                'count': round_info['count'],
-                'cap': cap,
-                'cap_reached': False,
-                'next_round': round_info['count'] + 1,
-                'remaining_before_cap': cap - round_info['count'],
-                'github_count': round_info['github_count'],
-                'local_count': round_info['local_count'],
-                'rounds': round_info['rounds'],
-            },
+            'review_rounds': round_info,
         }
         if root is not None:
             row['run_dir_hint'] = str(suggested_run_dir(root, repo, pr_number, revision['head']))
@@ -970,7 +1021,7 @@ def plan_reviews(api, history, prior, state, number=None, repository=None, check
     return {'login': LOGIN, 'searchComplete': search_complete, 'selected': selected, 'skipped': skipped, 'warnings': warnings}
 
 
-def recheck(api, repository, number, expected, state=None, max_rounds=None, check_cap=False):
+def recheck(api, repository, number, expected, state):
     repo = normalize_repo(repository)
     pr = fetch_pr(api, repo, number)
     reason = eligibility_reason(pr, expected_repo=repo)
@@ -978,31 +1029,18 @@ def recheck(api, repository, number, expected, state=None, max_rounds=None, chec
         raise ValueError('PR no longer directly requested, open and non-draft')
     if pins(pr) != expected:
         raise ValueError('head or base moved; replan the current revision')
-    if check_cap:
-        cap = resolve_max_rounds(max_rounds)
-        key = pr_key(repo, number)
-        github_reviews = fetch_pr_reviews(api, repo, number)
-        round_info = count_changes_requested_rounds(github_reviews, state or {}, key)
-        if round_info['count'] >= cap:
-            raise ValueError(
-                f'automated review round cap reached ({round_info["count"]}/{cap} CHANGES_REQUESTED '
-                f'reviews by {LOGIN}); escalate to Alexis instead of publishing another automated review'
-            )
-        return github_reviews
-    return None
+    github_reviews = fetch_pr_reviews(api, repo, number)
+    round_info = review_loop_report(api, repo, number, expected['head'], github_reviews, state)
+    if round_info['loop']['escalate']:
+        item = {'key': pr_key(repo, number), 'number': number, 'repository': repo, 'url': pr['html_url']}
+        raise ReviewLoopDetected(loop_escalation({**item, **expected}, round_info))
+    return round_info
 
 
-def claim(root, slots, state, selection, run_dir, thread, max_rounds=None, github_reviews=None):
+def claim(root, slots, state, selection, run_dir, thread, round_info):
     repo = normalize_repo(selection['repository'])
     number = int(selection['number'])
     key = pr_key(repo, number)
-    cap = resolve_max_rounds(max_rounds)
-    round_info = count_changes_requested_rounds(github_reviews, state, key)
-    if round_info['count'] >= cap:
-        raise ValueError(
-            f'automated review round cap reached ({round_info["count"]}/{cap} CHANGES_REQUESTED '
-            f'reviews by {LOGIN}); escalate to Alexis instead of dispatching another automated review'
-        )
     run_dir = str(run_dir.resolve())
     attempts = [
         (token, job) for token, job in state['jobs'].items()
@@ -1023,7 +1061,7 @@ def claim(root, slots, state, selection, run_dir, thread, max_rounds=None, githu
         'pins': {k: selection[k] for k in ('head', 'base')},
         'kind': selection.get('kind'),
         'basis_mode': (selection.get('basis') or {}).get('mode'),
-        'prior_changes_requested_rounds': (selection.get('review_rounds') or {}).get('count', round_info['count']),
+        'prior_changes_requested_rounds': round_info['count'],
         'checkout': selection.get('checkout'),
         'run_dir': run_dir,
         'thread': thread,
@@ -1149,6 +1187,7 @@ def finish(state, token, status, reason, cleanup, ping_alexis=False):
         'html_path': report,
         'summary_path': summary_path,
         'review_url': review_url,
+        'reused_threads': pub_obj.get('reused_threads') or rendered_pub.get('reused_threads') or [],
         'reason': reason,
         'live': rendered_live or raw_live,
         'publication': rendered_publication or raw_publication,
@@ -1262,22 +1301,20 @@ def main(argv=None):
     plan.add_argument('--number', type=int, help='Plan the PR named in a review-request event')
     plan.add_argument('--repos-config', type=Path, help='JSON file mapping owner/name to local checkout path')
     plan.add_argument('--t3-projects', type=Path, help='JSON file exported from t3_project_list for checkout resolution')
-    plan.add_argument('--max-rounds', type=int, help=f'Max prior CHANGES_REQUESTED rounds before escalating (default {DEFAULT_MAX_CHANGES_REQUESTED_ROUNDS})')
     plan.add_argument('--output', type=Path, required=True)
     start = commands.add_parser('claim')
     start.add_argument('--selection', type=Path, required=True)
     start.add_argument('--run-dir', type=Path, required=True)
     start.add_argument('--thread', required=True)
     start.add_argument('--host-ready', action='store_true')
-    start.add_argument('--max-rounds', type=int, help=f'Max prior CHANGES_REQUESTED rounds before escalating (default {DEFAULT_MAX_CHANGES_REQUESTED_ROUNDS})')
     commands.add_parser('park').add_argument('--token', required=True)
     guard_cmd = commands.add_parser('guard')
     guard_cmd.add_argument('--token', required=True)
-    guard_cmd.add_argument('--max-rounds', type=int, help=f'Max prior CHANGES_REQUESTED rounds before escalating (default {DEFAULT_MAX_CHANGES_REQUESTED_ROUNDS})')
     live = commands.add_parser('claim-live')
     live.add_argument('--token', required=True)
     live.add_argument('--host-ready', action='store_true')
-    live.add_argument('--max-rounds', type=int, help=f'Max prior CHANGES_REQUESTED rounds before escalating (default {DEFAULT_MAX_CHANGES_REQUESTED_ROUNDS})')
+    for command in (plan, start, guard_cmd, live):
+        command.add_argument('--max-rounds', type=int, help='Deprecated and ignored')
     release = commands.add_parser('finish')
     release.add_argument('--token', required=True)
     release.add_argument('--status', choices=('completed', 'blocked', 'failed'), required=True)
@@ -1355,23 +1392,11 @@ def main(argv=None):
             selection = plan_reviews(
                 api, history, prior, state,
                 number=number, repository=repository, checkout_map=checkout_map, root=root,
-                max_rounds=args.max_rounds,
             )
             save_json(args.output, selection)
             with slots.locked(root):
                 state = read_state(root)
-                added = add_plan_skips(state, selection['skipped'])
-                if added:
-                    today = digest_date(now())
-                    today_key = today.isoformat()
-                    if today_key not in state['pending_digest_dates']:
-                        state['pending_digest_dates'].append(today_key)
-                save_state(root, state)
-                if added:
-                    try:
-                        export_digest(root, state, today)
-                    except OSError:
-                        pass
+                record_skips(root, state, selection['skipped'])
             print(json.dumps({
                 'selection': str(args.output),
                 'count': len(selection['selected']),
@@ -1391,15 +1416,15 @@ def main(argv=None):
             repository = selection['repository']
             with slots.locked(root):
                 pre_state = read_state(root)
-            github_reviews = recheck(
+            round_info = recheck(
                 api, repository, number, {key: selection[key] for key in ('head', 'base')},
-                state=pre_state, max_rounds=args.max_rounds, check_cap=True,
+                state=pre_state,
             )
             with slots.locked(root):
                 state = read_state(root)
                 token = claim(
                     root, slots, state, selection, args.run_dir, args.thread,
-                    max_rounds=args.max_rounds, github_reviews=github_reviews,
+                    round_info,
                 )
                 save_state(root, state)
             print(json.dumps({'token': token, 'repository': repository, 'pr_key': pr_key(repository, number)}))
@@ -1410,7 +1435,7 @@ def main(argv=None):
             reservation = active_job(pre_state, token)
         recheck(
             api, reservation['repository'], reservation['number'], reservation['pins'],
-            state=pre_state, max_rounds=args.max_rounds, check_cap=True,
+            state=pre_state,
         )
         with slots.locked(root):
             state = read_state(root)
@@ -1437,16 +1462,20 @@ def main(argv=None):
         }))
         return 0
     except Exception as exc:  # CLI boundary, including dependency and GitHub failures.
+        escalation = exc.row if isinstance(exc, ReviewLoopDetected) else None
         if slots is not None:
             try:
                 with slots.locked(root):
                     state = read_state(root)
-                    defer(state, args.command, str(exc), number, token, repository=repository)
-                    save_state(root, state)
+                    if escalation is not None:
+                        record_skips(root, state, [escalation])
+                    else:
+                        defer(state, args.command, str(exc), number, token, repository=repository)
+                        save_state(root, state)
             except (OSError, ValueError, TypeError):
                 pass
-        print(json.dumps({'status': 'deferred', 'command': args.command, 'repository': repository,
-                          'number': number, 'token': token, 'reason': str(exc)}))
+        print(json.dumps(escalation or {'status': 'deferred', 'command': args.command, 'repository': repository,
+                                       'number': number, 'token': token, 'reason': str(exc)}))
         return 2
 
 

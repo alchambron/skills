@@ -1,14 +1,19 @@
 # Changelog
 
+## 1.8.0
+
+- Replaced the automated round limit with a review loop score based on repeated findings, unresolved threads, and whether the PR head moved. Scores above 75% ask Alexis to review directly. Unpublished escalations supply no round evidence.
+- Kept `--max-rounds` as a deprecated no-op and stopped reading `REVIEW_QUEUE_MAX_ROUNDS`. Regenerated digests omit superseded count-based skips.
+
 ## 1.7.0
 
-- Raised the default automated review cap to four `CHANGES_REQUESTED` rounds. Override it with `--max-rounds` or `$REVIEW_QUEUE_MAX_ROUNDS`.
+- Raised the default automated review cap to four `CHANGES_REQUESTED` rounds. The flag and environment variable could override it.
 
 ## 1.6.0
 
 - Introduced a configurable automated review cap of two `CHANGES_REQUESTED` rounds. The queue counted reviews by `alchambron` from paginated GitHub PR review history and verified `REQUEST_CHANGES` jobs in `state.json`, deduplicated them by review URL or commit, and reset the count after any `APPROVED` review by `alchambron`.
-- Once a PR reaches the cap, `plan` stops auto-dispatching it and emits a `needs_attention` skip with `ping_alexis: true`, a concise round summary, and clickable prior-review links in `plan` stdout and the dated digest's **Needs attention** section. `claim`, `guard`, and `claim-live` enforce the same cap as defense-in-depth, and review-history fetch errors fail closed.
-- Selected PRs below the cap now include `review_rounds` metadata so `review-all` can apply follow-up convergence and scope discipline.
+- At the time, reaching the limit stopped dispatch and emitted a `needs_attention` skip with `ping_alexis: true`, a concise round summary, and clickable prior-review links in `plan` stdout and the dated digest's **Needs attention** section. `claim`, `guard`, and `claim-live` enforced the same limit, and review-history fetch errors failed closed.
+- Selected PRs began carrying `review_rounds` metadata so `review-all` can apply follow-up convergence and scope discipline.
 - `finish --status completed` now also requires `--ping-alexis --reason "..."` when an issues verdict withholds publication (`publication: not_requested`, e.g., whack-a-mole or architectural loop escalation) and emits `owner/repo#N review escalated, needs Alexis decision` in the digest.
 - Updated `requirements.json` to require `review-all >= 1.5.0`.
 
