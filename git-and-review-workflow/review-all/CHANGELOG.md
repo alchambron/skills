@@ -1,5 +1,9 @@
 # Changelog
 
+## 1.5.1
+
+- Updated the review-queue companion documentation for its score-based loop check.
+
 ## 1.5.0
 
 - Added **Follow-up review convergence and scope discipline** rules to `SKILL.md`: follow-up reviews after prior `CHANGES_REQUESTED` rounds focus on verifying prior findings and regressions in new commits without expanding scope, honor prior closing commitments/checklists, and escalate whack-a-mole or architectural loops to Alexis (`publication.status: not_requested` with recommended direction) instead of posting endless incremental `REQUEST_CHANGES` reviews.

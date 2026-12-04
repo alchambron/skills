@@ -3,7 +3,6 @@ import copy
 import importlib.util
 from io import StringIO
 import json
-import os
 from pathlib import Path
 import sys
 import tempfile
@@ -57,7 +56,7 @@ def changes_requested_reviews(number, count):
     return [
         {
             'id': n, 'user': {'login': 'alchambron'}, 'state': 'CHANGES_REQUESTED',
-            'commit_id': str(n) * 40, 'submitted_at': f'2026-11-{22 + n:02d}T10:00:00Z',
+            'commit_id': f'{n:040x}', 'submitted_at': f'2026-11-23T10:{n:02d}:00Z',
             'html_url': f'https://github.com/{JOULE}/pull/{number}#pullrequestreview-{n}',
             'body': f'Round {n}',
         }
@@ -65,11 +64,25 @@ def changes_requested_reviews(number, count):
     ]
 
 
+def finding(number, review, comment, body='Fix formatter', path='src/format.ts', resolved=False, repo=JOULE):
+    return {
+        'path': path,
+        'isResolved': resolved,
+        'comments': {'nodes': [{
+            'body': body,
+            'url': f'https://github.com/{repo}/pull/{number}#discussion_r{comment}',
+            'pullRequestReview': {'databaseId': review},
+        }]},
+    }
+
+
 class GitHub:
     def __init__(self, prs):
         self.prs = {(pr['base']['repo']['full_name'], pr['number']): pr for pr in prs}
         self.reviews = {}
         self.review_errors = {}
+        self.thread_pages = {}
+        self.thread_errors = {}
         self.requests = []
         self.search_hits = None
 
@@ -78,6 +91,22 @@ class GitHub:
 
     def set_reviews(self, number, reviews, repo=JOULE):
         self.reviews[(repo, number)] = list(reviews)
+
+    def set_threads(self, number, *pages, repo=JOULE):
+        self.thread_pages[(repo, number)] = pages
+
+    def graphql(self, query, variables):
+        repo = f"{variables['owner']}/{variables['name']}"
+        number = variables['number']
+        self.requests.append(('reviewThreads', variables))
+        if (repo, number) in self.thread_errors:
+            raise self.thread_errors[(repo, number)]
+        pages = self.thread_pages.get((repo, number), ([],))
+        index = int(variables['after'] or 0)
+        return {'repository': {'pullRequest': {'reviewThreads': {
+            'nodes': pages[index],
+            'pageInfo': {'hasNextPage': index + 1 < len(pages), 'endCursor': str(index + 1)},
+        }}}}
 
     def get(self, endpoint, parameters=None):
         self.requests.append((endpoint, parameters))
@@ -138,7 +167,6 @@ class QueueTests(unittest.TestCase):
             'REVIEW_STATE_DIR': str(self.root / 'review-all'),
             'REVIEW_QUEUE_REPOS_CONFIG': str(self.repos_config),
         }))
-        os.environ.pop('REVIEW_QUEUE_MAX_ROUNDS', None)
 
     def start_patch(self, patcher):
         patcher.start()
@@ -742,94 +770,87 @@ class QueueTests(unittest.TestCase):
         self.assertEqual({'exports': [str(path)], 'failures': {}}, result)
         self.assertEqual(before_midnight.isoformat(), json.loads(path.read_text())['reviews'][0]['finished_at'])
 
-    def test_round_cap_from_github_reviews_escalates_instead_of_dispatching(self):
-        self.api.prs = {}
-        self.api.add(pull(1845, repo=JOULE, head='d' * 40))
+    def test_review_loop_threshold_uses_new_findings_head_and_unresolved_threads(self):
+        reviews = changes_requested_reviews(12, 2)
+        self.api.set_reviews(12, reviews)
+        head = reviews[-1]['commit_id']
+        self.api.add(pull(12, head=head))
+        first = finding(12, 1, 1)
+        repeat = finding(12, 2, 2, body='Fix  formatter')
+        new = finding(12, 2, 3, body='Handle negative values')
+        third = finding(12, 2, 4, body='Handle empty values')
+        for threads, expected, escalate in (
+            ([first, repeat, new, third], 2 / 3, False),
+            ([first, repeat, new], .75, False),
+            ([first, repeat], 1.0, True),
+            ([first, {**repeat, 'isResolved': True}], .70, False),
+            ([first, new], .20, False),
+        ):
+            with self.subTest(score=expected):
+                self.api.set_threads(12, threads[:1], threads[1:])
+                plan = self.plan('--number', '12')
+                row, = plan['skipped' if escalate else 'selected']
+                score = row['review_rounds']['loop']
+                self.assertAlmostEqual(expected, score['score'])
+                self.assertEqual(escalate, score['escalate'])
+                if escalate:
+                    self.assertEqual('needs_attention', row['status'])
+                    self.assertTrue(row['ping_alexis'])
+                    self.assertIn('Alexis, please review this PR yourself.', row['ping'])
+                    self.assertEqual(row['ping'], self.last_plan_stdout['skipped'][0]['ping'])
 
-        def gh_review(rid, state, commit_id, submitted_at, user='alchambron', body='Fix finding'):
-            return {
-                'id': rid,
-                'user': {'login': user},
-                'state': state,
-                'commit_id': commit_id,
-                'submitted_at': submitted_at,
-                'html_url': f'https://github.com/{JOULE}/pull/1845#pullrequestreview-{rid}',
-                'body': body,
-            }
-
-        reviews = changes_requested_reviews(1845, 4)
-        # Three change requests plus reviews that do not count still allow round four.
-        self.api.set_reviews(1845, [
-            *reviews[:3],
-            gh_review(102, 'CHANGES_REQUESTED', '1' * 40, '2026-11-23T11:00:00Z', user='other-dev'),
-            gh_review(103, 'COMMENTED', '2' * 40, '2026-11-23T12:00:00Z'),
-            gh_review(104, 'DISMISSED', '2' * 40, '2026-11-23T13:00:00Z'),
-        ])
-        under_cap = self.plan('--repo', JOULE, '--number', '1845')
-        self.assertEqual([f'{JOULE}#1845'], [row['key'] for row in under_cap['selected']])
-        rounds_meta = under_cap['selected'][0]['review_rounds']
-        self.assertEqual((3, 4, False, 4, 1), (
-            rounds_meta['count'], rounds_meta['cap'], rounds_meta['cap_reached'],
-            rounds_meta['next_round'], rounds_meta['remaining_before_cap'],
-        ))
-
-        # Put the fourth change request on a later page to exercise pagination and escalation.
-        paginated = [
-            *reviews[:3],
-            *[gh_review(200 + i, 'COMMENTED', '2' * 40, f'2026-11-23T14:{i // 60:02d}:{i % 60:02d}Z', user='other-dev')
-              for i in range(105)],
-            reviews[3],
-        ]
-        self.api.set_reviews(1845, paginated)
-        at_cap = self.plan('--repo', JOULE, '--number', '1845')
-        self.assertEqual([], at_cap['selected'])
-        self.assertEqual(1, len(at_cap['skipped']))
-        skipped = at_cap['skipped'][0]
-        self.assertEqual('needs_attention', skipped['status'])
-        self.assertTrue(skipped['ping_alexis'])
-        self.assertIn('4/4 CHANGES_REQUESTED', skipped['reason'])
-        self.assertIn('+1 earlier, 2026-11-24 @ 22222222, 2026-11-25 @ 33333333, 2026-11-26 @ 44444444', skipped['ping'])
-        self.assertEqual(4, skipped['review_rounds']['count'])
-        self.assertTrue(skipped['review_rounds']['cap_reached'])
-        self.assertTrue(self.last_plan_stdout['skipped'][0]['ping_alexis'])
-        self.assertEqual(4, self.last_plan_stdout['skipped'][0]['review_rounds']['count'])
-
-        # Repeat plan at same head does not duplicate skip in state or digest; digest shows Needs attention + links.
-        self.plan('--repo', JOULE, '--number', '1845')
+        # An unreviewed head lowers the score. Repeated open findings can still show a loop across pushes.
+        self.api.add(pull(12))
+        self.api.set_threads(12, [first, repeat, new])
+        plan = self.plan('--number', '12')
+        self.assertEqual(.55, plan['selected'][0]['review_rounds']['loop']['score'])
+        self.api.set_threads(12, [first, repeat])
+        plan = self.plan('--number', '12')
+        self.assertEqual(.80, plan['skipped'][0]['review_rounds']['loop']['score'])
+        self.plan('--number', '12')
         today = queue.digest_date(queue.now()).isoformat()
         digest_json = json.loads((self.state / f'digest/{today}.json').read_text())
-        matching_skips = [s for s in digest_json['skips'] if s.get('pr_key') == f'{JOULE}#1845']
-        self.assertEqual(1, len(matching_skips))
+        self.assertEqual(2, len(digest_json['skips']))  # One escalation per head.
         digest_md = (self.state / f'digest/{today}.md').read_text()
         self.assertIn('## Needs attention', digest_md)
         for review in reviews:
             self.assertIn(review['html_url'], digest_md)
 
-        # An APPROVED review by alchambron resets the round counter for subsequent re-requests.
-        self.api.set_reviews(1845, paginated + [
-            gh_review(400, 'APPROVED', '5' * 40, '2026-11-27T10:00:00Z', body='Looks good'),
+    def test_many_rounds_with_progress_and_deprecated_overrides(self):
+        reviews = changes_requested_reviews(12, 12)
+        other_user_reviews = [
+            {**reviews[0], 'user': {'login': 'other-dev'}, 'id': i}
+            for i in range(100, 200)
+        ]
+        self.api.set_reviews(12, [*other_user_reviews, *reviews])
+        self.api.set_threads(12, [
+            finding(12, review['id'], review['id'],
+                    body='Old repeat' if review['id'] <= 10 else f"Finding {review['id']}")
+            for review in reviews
         ])
-        reset_plan = self.plan('--repo', JOULE, '--number', '1845')
-        self.assertEqual([f'{JOULE}#1845'], [row['key'] for row in reset_plan['selected']])
-        self.assertEqual(0, reset_plan['selected'][0]['review_rounds']['count'])
+        with patch.dict('os.environ', {'REVIEW_QUEUE_MAX_ROUNDS': '1'}):
+            plan = self.plan('--number', '12', '--max-rounds', '1')
+            rounds = plan['selected'][0]['review_rounds']
+            self.assertEqual(12, rounds['count'])
+            self.assertEqual(0, rounds['loop']['score'])
+            token = json.loads(self.cli(
+                'claim', '--selection', str(self.selection), '--run-dir', str(self.run),
+                '--thread', 'thread-link', '--host-ready', '--max-rounds', '1',
+            ))['token']
+            self.cli('guard', '--token', token, '--max-rounds', '1')
+            self.cli('park', '--token', token)
+            self.cli('claim-live', '--token', token, '--host-ready', '--max-rounds', '1')
 
-    def test_round_cap_plan_overrides_default_and_environment(self):
-        self.api.set_reviews(12, changes_requested_reviews(12, 4))
-        args = ('--repo', JOULE, '--number', '12')
+    def test_fewer_than_two_rounds_score_zero_even_at_reviewed_head(self):
+        review, = changes_requested_reviews(12, 1)
+        self.api.add(pull(12, head=review['commit_id']))
+        self.api.set_reviews(12, [review])
+        self.api.set_threads(12, [finding(12, 1, 1)])
+        row, = self.plan('--number', '12')['selected']
+        self.assertEqual(0, row['review_rounds']['loop']['score'])
+        self.assertFalse(any(endpoint == 'reviewThreads' for endpoint, _ in self.api.requests))
 
-        allowed = self.plan(*args, '--max-rounds', '5')
-        self.assertEqual(5, allowed['selected'][0]['review_rounds']['cap'])
-        self.assertEqual(5, allowed['selected'][0]['review_rounds']['next_round'])
-
-        with patch.dict('os.environ', {'REVIEW_QUEUE_MAX_ROUNDS': '6'}):
-            allowed = self.plan(*args)
-            self.assertEqual(6, allowed['selected'][0]['review_rounds']['cap'])
-            capped = self.plan(*args, '--max-rounds', '3')
-            self.assertEqual([], capped['selected'])
-            self.assertIn('4/3 CHANGES_REQUESTED', capped['skipped'][0]['reason'])
-            self.cli('plan', *args, '--max-rounds', '0', '--output', str(self.selection), expected=2)
-
-    def test_round_cap_from_durable_queue_state_and_deduplication_with_github(self):
+    def test_durable_verified_rounds_deduplicate_and_can_supply_loop_evidence(self):
         self.api.prs = {}
         self.api.add(pull(1845, repo=JOULE, head='e' * 40))
         url1 = f'https://github.com/{JOULE}/pull/1845#pullrequestreview-101'
@@ -855,27 +876,40 @@ class QueueTests(unittest.TestCase):
         self.assertEqual([f'{JOULE}#1845'], [row['key'] for row in deduped['selected']])
         self.assertEqual(1, deduped['selected'][0]['review_rounds']['count'])
 
-        # Four verified REQUEST_CHANGES in durable state trigger the cap with no GitHub reviews.
+        # A verified job can retain a reused finding even if GitHub omits its review from REST history.
         state = queue.read_state(self.state)
-        for n in range(2, 5):
-            state['jobs'][f'tok-{n}'] = {
-                'repository': JOULE, 'number': 1845, 'pr_key': f'{JOULE}#1845', 'status': 'finished',
-                'pins': {'head': str(n) * 40, 'base': BASE}, 'run_dir': f'/r{n}', 'thread': f't{n}', 'phase': 'static',
-                'finished_at': f'2026-11-{22 + n}T10:00:00+00:00',
-                'result': {'status': 'completed', 'verdict': 'issues', 'publication': 'verified',
-                           'review_url': f'https://github.com/{JOULE}/pull/1845#pullrequestreview-{100 + n}',
-                           'html_path': f'/r{n}/report/scenario-guide.html',
-                           'ping': f'{JOULE}#1845 changes requested, see report'},
-            }
+        reused = finding(1845, 101, 1)
+        state['jobs']['tok-2'] = {
+            'repository': JOULE, 'number': 1845, 'pr_key': f'{JOULE}#1845', 'status': 'finished',
+            'pins': {'head': '2' * 40, 'base': BASE}, 'run_dir': '/r2', 'thread': 't2', 'phase': 'static',
+            'finished_at': '2026-11-24T10:00:00+00:00',
+            'result': {'status': 'completed', 'verdict': 'issues', 'publication': 'verified',
+                       'review_url': f'https://github.com/{JOULE}/pull/1845#pullrequestreview-102',
+                       'reused_threads': [reused['comments']['nodes'][0]['url']]},
+        }
         queue.save_state(self.state, state)
-        self.api.set_reviews(1845, [])
-        capped = self.plan('--repo', JOULE, '--number', '1845')
-        self.assertEqual([], capped['selected'])
-        self.assertEqual('needs_attention', capped['skipped'][0]['status'])
-        self.assertIn('4/4 CHANGES_REQUESTED', capped['skipped'][0]['reason'])
-        self.assertEqual(4, capped['skipped'][0]['review_rounds']['count'])
+        self.api.set_threads(1845, [reused])
+        skipped, = self.plan('--repo', JOULE, '--number', '1845')['skipped']
+        self.assertEqual(2, skipped['review_rounds']['count'])
+        self.assertEqual(.80, skipped['review_rounds']['loop']['score'])
 
-        # An approval resets all four durable rounds for both plan and claim.
+        # Legacy verified jobs can recover the same reuse from their exact pinned ledger.
+        legacy = state['jobs']['tok-2']
+        legacy_run = self.root / 'legacy-review'
+        legacy['run_dir'] = str(legacy_run)
+        reused_urls = legacy['result'].pop('reused_threads')
+        queue.save_json(legacy_run / 'results.json', {'prs': [{
+            'repository': JOULE,
+            'number': 1845,
+            'head_sha': legacy['pins']['head'],
+            'base_sha': legacy['pins']['base'],
+            'publication': {'review_url': legacy['result']['review_url'], 'reused_threads': reused_urls},
+        }]})
+        queue.save_state(self.state, state)
+        skipped, = self.plan('--repo', JOULE, '--number', '1845')['skipped']
+        self.assertEqual(.80, skipped['review_rounds']['loop']['score'])
+
+        # An approval resets both durable rounds for plan and claim.
         self.api.set_reviews(1845, [
             {'id': 101, 'user': {'login': 'alchambron'}, 'state': 'CHANGES_REQUESTED',
              'commit_id': '1' * 40, 'submitted_at': '2026-11-23T10:00:00Z', 'html_url': url1, 'body': 'R1'},
@@ -890,27 +924,32 @@ class QueueTests(unittest.TestCase):
         self.cli('finish', '--token', claimed['token'], '--status', 'failed', '--reason', 'reset test cleanup',
                  '--cleanup-verified')
 
-    def test_claim_guard_and_review_fetch_failure_enforce_round_cap_fail_closed(self):
-        self.api.prs = {}
-        self.api.add(pull(1845, repo=JOULE, head=HEAD))
-        reviews = changes_requested_reviews(1845, 4)
+    def test_claim_guard_and_claim_live_recheck_loop_score(self):
+        reviews = changes_requested_reviews(12, 2)
+        self.api.set_threads(12, [finding(12, 1, 1), finding(12, 2, 2)])
 
-        # The fourth review can land between plan and claim.
-        self.api.set_reviews(1845, reviews[:3])
-        self.plan('--repo', JOULE, '--number', '1845')
-        self.api.set_reviews(1845, reviews)
+        self.api.set_reviews(12, reviews[:1])
+        self.plan('--number', '12')
+        self.api.set_reviews(12, reviews)
         blocked_claim = self.claim(expected=2)
-        self.assertIn('4/4 CHANGES_REQUESTED', blocked_claim['reason'])
+        self.assertEqual('needs_attention', blocked_claim['status'])
 
-        # The guard also checks the fourth review if it lands after claim.
-        self.api.set_reviews(1845, reviews[:3])
-        self.plan('--repo', JOULE, '--number', '1845')
+        self.api.set_reviews(12, reviews[:1])
+        self.plan('--number', '12')
         token = self.claim()['token']
-        self.api.set_reviews(1845, reviews)
+        self.api.set_reviews(12, reviews)
         blocked_guard = json.loads(self.cli('guard', '--token', token, expected=2))
-        self.assertIn('4/4 CHANGES_REQUESTED', blocked_guard['reason'])
+        self.assertEqual(blocked_claim['ping'], blocked_guard['ping'])
 
-        # Review-history fetch error fails closed during plan with a stable deduplicated skip reason.
+        self.cli('park', '--token', token)
+        blocked_live = json.loads(self.cli('claim-live', '--token', token, '--host-ready', expected=2))
+        self.assertEqual(blocked_claim['ping'], blocked_live['ping'])
+        self.assertEqual('waiting_live', queue.read_state(self.state)['jobs'][token]['phase'])
+        today = queue.digest_date(queue.now()).isoformat()
+        digest = json.loads((self.state / f'digest/{today}.json').read_text())
+        self.assertEqual([blocked_claim['ping']], [skip['ping'] for skip in digest['skips']])
+
+    def test_review_history_and_thread_fetch_failures_are_explicit_skips(self):
         self.api.add(pull(1846, repo=JOULE, head=HEAD))
         self.api.review_errors[(JOULE, 1846)] = RuntimeError('GitHub 502 request-id-1')
         failed_plan = self.plan('--repo', JOULE, '--number', '1846')
@@ -921,6 +960,14 @@ class QueueTests(unittest.TestCase):
         self.plan('--repo', JOULE, '--number', '1846')
         skips_1846 = [s for s in queue.read_state(self.state)['skips'] if s.get('pr_key') == f'{JOULE}#1846']
         self.assertEqual(1, len(skips_1846))
+
+        self.api.review_errors.clear()
+        self.api.set_reviews(1846, changes_requested_reviews(1846, 2))
+        self.api.thread_errors[(JOULE, 1846)] = RuntimeError('GitHub review-thread timeout')
+        failed_threads = self.plan('--repo', JOULE, '--number', '1846')
+        self.assertEqual([], failed_threads['selected'])
+        self.assertEqual('failed to evaluate review loop', failed_threads['skipped'][0]['reason'])
+        self.assertIn('GitHub review-thread timeout', failed_threads['warnings'][0])
 
     def test_unpublished_issues_escalation_requires_ping_alexis_and_emits_escalated_ping(self):
         self.api.prs = {}
@@ -962,14 +1009,22 @@ class QueueTests(unittest.TestCase):
         self.assertEqual(f'{JOULE}#1845 review escalated, needs Alexis decision', finished['ping'])
         self.assertTrue(finished['ping_alexis'])
 
-        # P3 regression: unpublished escalation counts toward the round cap so a subsequent author push
-        # does not loop review -> escalate indefinitely.
+        # Three real rounds and two unpublished escalations used to reach five in the planner.
+        state = queue.read_state(self.state)
+        state['jobs']['older-escalation'] = copy.deepcopy(state['jobs'][token])
+        state['jobs']['older-escalation']['pins']['head'] = 'e' * 40
+        queue.save_state(self.state, state)
         self.api.prs[(JOULE, 1845)]['head']['sha'] = 'f' * 40
-        next_plan = self.plan('--repo', JOULE, '--number', '1845')
-        self.assertEqual([], next_plan['selected'])
-        self.assertEqual('needs_attention', next_plan['skipped'][0]['status'])
-        self.assertEqual(4, next_plan['skipped'][0]['review_rounds']['count'])
-        self.assertEqual('queue_escalation', next_plan['skipped'][0]['review_rounds']['rounds'][-1]['source'])
+        row, = self.plan('--repo', JOULE, '--number', '1845')['selected']
+        self.assertEqual([1, 2, 3], [r['id'] for r in row['review_rounds']['rounds']])
+        self.assertEqual(0, row['review_rounds']['local_count'])
+        self.assertEqual(0, row['review_rounds']['loop']['score'])
+
+        # With only unpublished escalations, there are no rounds or loop evidence.
+        self.api.set_reviews(1845, [])
+        row, = self.plan('--repo', JOULE, '--number', '1845')['selected']
+        self.assertEqual([], row['review_rounds']['rounds'])
+        self.assertEqual(0, row['review_rounds']['loop']['score'])
 
     def test_pre_approval_review_finished_after_approval_and_dismissed_reviews_are_not_readded(self):
         self.api.prs = {}

@@ -122,6 +122,7 @@ def snapshot(state, day):
         _normalize_skip(row)
         for row in state.get('skips', [])
         if isinstance(row, dict) and row.get('at') and digest_date(datetime.fromisoformat(row['at'])) == day
+        and not str(row.get('reason') or '').startswith('automated review round cap reached (')
     ]
     skips = _dedupe_skips(raw_skips)
     repos_by_lower = {}
