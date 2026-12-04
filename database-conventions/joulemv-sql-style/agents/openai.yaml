@@ -1,0 +1,6 @@
+interface:
+  display_name: "JouleMV SQL house style"
+  short_description: "Conform new update-tenant.sql blocks to Bahareh's style"
+  default_prompt: "Use $joulemv-sql-style to conform this branch's new update-tenant.sql migration blocks to Bahareh's house style, renumber them past open PRs, and verify them."
+policy:
+  allow_implicit_invocation: false
