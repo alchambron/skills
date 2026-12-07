@@ -1,5 +1,13 @@
 # Changelog
 
+## 1.6.0
+
+- Select actionable commented reviews, inline comments and PR issue comments alongside current human change requests.
+- Keep post-feedback pushes eligible and verify earlier fixes per finding, with replies and confirmed reviewer re-requests.
+- Persist feedback IDs by head, verified publication, deferred draft requests and deduplicated escalation reasons.
+- Add three draft modes and an opt-in, exact-patch workflow for reviewer-requested PR splits.
+- Preserve shared slots and enforce the permanent JouleMV STOP list.
+
 ## 1.5.1
 
 - Treat `feat/joulemv-consumption` as an integration branch in `EnerZam/EnerZam_UI_React` so its open PR does not enter ownership checks for feature PRs targeting it. Mixed-author feature stacks remain excluded.

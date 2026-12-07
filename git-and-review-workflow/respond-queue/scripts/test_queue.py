@@ -63,6 +63,8 @@ class FakeGitHub:
         self.reviews = [review()]
         self.inventory = [self.pr]
         self.other_prs = {}
+        self.comments = {}
+        self.other_reviews = {}
         self.requests = []
 
     def add(self, repository, number=1):
@@ -83,6 +85,10 @@ class FakeGitHub:
         self.requests.append(endpoint)
         if endpoint == f'repos/{q.REPOSITORY}/pulls?state=open':
             return self.inventory
+        if endpoint in self.comments:
+            return self.comments[endpoint]
+        if endpoint in self.other_reviews:
+            return self.other_reviews[endpoint]
         if endpoint == f'repos/{q.REPOSITORY}/pulls/1/reviews':
             return self.reviews
         for repo, number in self.other_prs:
@@ -329,7 +335,7 @@ class StackTests(unittest.TestCase):
 
 
 class VersionTests(Contexts):
-    def folders(self, respond_all='1.0.0', respond='1.0.0'):
+    def folders(self, respond_all='1.0.0', respond='1.2.0'):
         root = Path(self.enter(tempfile.TemporaryDirectory()))
         for name, value in (('ra', respond_all), ('r', respond)):
             (root/name).mkdir(); (root/name/'VERSION').write_text(value + '\n')
@@ -337,8 +343,8 @@ class VersionTests(Contexts):
 
     def test_ranges(self):
         q.check_versions(*self.folders())
-        q.check_versions(*self.folders('1.9.9', '1.0.1'))
-        for values in [('2.0.0', '1.0.0'), ('0.9.9', '1.0.0'), ('1.0', '1.0.0'), ('1.0.0', '01.0.0'),
+        q.check_versions(*self.folders('1.9.9', '1.2.1'))
+        for values in [('2.0.0', '1.2.0'), ('0.9.9', '1.2.0'), ('1.0', '1.2.0'), ('1.0.0', '1.1.0'), ('1.0.0', '01.0.0'),
                        ('1.0.0', 'v1.0.0'), ('1.0.0-beta', '1.0.0')]:
             with self.assertRaises(ValueError, msg=values): q.check_versions(*self.folders(*values))
 
@@ -665,40 +671,33 @@ class CliTests(Contexts):
         inventory = [{'number': row['number'], 'url': row['url'], 'state': 'OPEN',
                       'author': {'login': 'alchambron'}, 'reviewDecision': 'CHANGES_REQUESTED',
                       'repository': {'nameWithOwner': row['repository']}} for row in discovery['matches']]
-        self.collection_urls = []
-        original_run = subprocess.run
-
-        def collect(command, **kwargs):
-            if Path(command[0]).name == 'git':
-                return original_run(command, **kwargs)
-            self.assertEqual(Path(command[1]).name, 'collect_feedback.py')
-            self.collection_urls = [command[i + 1] for i, arg in enumerate(command) if arg == '--pr']
-            report = {**discovery, 'matches': [row for row in discovery['matches']
-                                                if row['url'] in self.collection_urls]}
-            Path(command[command.index('--out') + 1]).write_text(json.dumps(report))
-
         output = self.root/'selection.json'
+        before = len(self.github.requests)
         with mock.patch.object(collector, 'discover', return_value=inventory) as metadata, \
-                mock.patch.object(q, 'companions', return_value=(collector, history, snapshotter)), \
-                mock.patch.object(q.subprocess, 'run', side_effect=collect):
+                mock.patch.object(q, 'companions', return_value=(collector, history, snapshotter)):
             code, out = run('--state', str(self.state), *global_flags, 'plan', '--output', str(output), *flags)
-        self.discovery_scope = metadata.call_args.args
+        self.discovery_scope = metadata.call_args.args if metadata.called else None
+        self.collection_urls = [
+            endpoint.removeprefix('repos/').removesuffix('/reviews')
+            for endpoint in self.github.requests[before:] if endpoint.endswith('/reviews')]
         return code, json.loads(out), output
 
     def test_plan_selects_current_batches_and_skips_others(self):
-        match = match_for()
-        self.assertEqual(self.plan({'complete': False, 'matches': [match]})[0], 2)
-        code, out, output = self.plan({'complete': True, 'matches': [match]})
+        discovery = {'matches': [match_for()]}
+        with mock.patch.object(self.github, 'pages', side_effect=RuntimeError('incomplete page')), \
+                mock.patch.object(q, 'pages', self.github.pages):
+            self.assertEqual(self.plan(discovery)[0], 2)
+        code, out, output = self.plan(discovery)
         self.assertEqual((code, out['count']), (0, 1))
         row = json.loads(output.read_text())['matches'][0]
-        self.assertEqual((row['feedback_batch'], row['headSha']), (BATCH, HEAD))
+        self.assertEqual(row['feedback_batch'], q.batch_id(row['untouched'], HEAD))
+        self.assertEqual(row['headSha'], HEAD)
         self.claim()
-        code, out, output = self.plan({'complete': True, 'matches': [match]})
+        code, out, output = self.plan(discovery)
         self.assertEqual(out['count'], 0)
         self.assertIn('resume saved run', json.loads(output.read_text())['skips'][0]['reason'])
         self.github.reviews.append(review('APPROVED', number=12, date='2026-01-02T00:00:00Z'))
-        stale = dict(match, untouched=[TRIGGER, {'kind': 'COMMENTED', 'url': 'x', 'date': DATE, 'author': 'a'}])
-        code, out, output = self.plan({'complete': True, 'matches': [stale]})
+        code, out, output = self.plan(discovery)
         self.assertEqual(out['count'], 0)
         self.assertIn('no current', json.loads(output.read_text())['skips'][0]['reason'])
 
@@ -724,7 +723,7 @@ class CliTests(Contexts):
         self.assertEqual((code, out.get('count')), (0, 0), out)
         skip, = json.loads(output.read_text())['skips']
         self.assertEqual(skip['pr_key'], f'{UI_REACT}#18')
-        self.assertEqual(skip['reason'], 'mixed or unknown stack ownership')
+        self.assertEqual(skip['reason'], q.ESCALATION_REASONS['mixed_stack'])
 
     def test_plan_discovers_both_repositories_and_scopes_optional_filters(self):
         self.github.add(WEB)
@@ -740,13 +739,16 @@ class CliTests(Contexts):
             with self.subTest(flags=flags):
                 code, out, output = self.plan(discovery, *flags)
                 self.assertEqual((code, out.get('count')), (0, len(keys)), out)
-                self.assertEqual({repo.casefold() for repo in self.discovery_scope[1]},
-                                 {repo.casefold() for repo in repos})
+                if len(flags) == 4:
+                    self.assertIsNone(self.discovery_scope)
+                else:
+                    self.assertEqual({repo.casefold() for repo in self.discovery_scope[1]},
+                                     {repo.casefold() for repo in repos})
                 rows = json.loads(output.read_text())['matches']
                 self.assertCountEqual([row['pr_key'] for row in rows], keys)
                 for row in rows:
                     self.assertEqual(row['checkout'], self.checkouts[row['repository']])
-                self.assertCountEqual(self.collection_urls, [row['url'] for row in rows])
+                self.assertCountEqual(self.collection_urls, [f"{row['repository']}/pulls/{row['number']}" for row in rows])
 
     def test_unflagged_plan_uses_defaults_with_only_joulemv_checkout(self):
         self.repos_config.unlink()
@@ -772,9 +774,8 @@ class CliTests(Contexts):
                 selection = json.loads(output.read_text())
                 self.assertEqual([row['url'] for row in selection['matches']], [URL])
                 row, = selection['skips']
-                self.assertEqual(row['status'], 'needs_attention')
                 self.assertEqual(row['pr_key'], f'{WEB}#1')
-                self.assertIn(f'{WEB}#1', row['ping'])
+                self.assertNotIn('ping', row)
                 self.assertIn(str(path), row['reason'])
                 recorded = self.state_data()['skips'][-1]
                 self.assertEqual((recorded['pr_key'], recorded['reason']), (row['pr_key'], row['reason']))
@@ -789,7 +790,7 @@ class CliTests(Contexts):
         discovery = {'complete': True, 'matches': [match_for(number=n) for n in (1, 2, 3)] + [match_for(WEB)]}
         code, out, output = self.plan(discovery, global_flags=('--review-skip-prs', str(override)))
         self.assertEqual((code, out.get('count')), (0, 1), out)
-        self.assertEqual(self.collection_urls, [pr_url(WEB, 1)])
+        self.assertEqual(self.collection_urls, [f'{WEB}/pulls/1'])
         self.assertFalse(any(endpoint.startswith(f'repos/{q.REPOSITORY}/') for endpoint in self.github.requests))
         rows = json.loads(output.read_text())['skips']
         self.assertCountEqual([row['pr_key'] for row in rows], [f'{q.REPOSITORY}#{n}' for n in (1, 2, 3)])
@@ -803,7 +804,7 @@ class CliTests(Contexts):
         match = match_for()
         code, out, output = self.plan({'complete': True, 'matches': [match]})
         self.assertEqual((code, out['count']), (0, 0))
-        record = self.state_data()['batches'][q.batch_key(q.REPOSITORY, 1, BATCH)]
+        record, = self.state_data()['batches'].values()
         self.assertEqual(record['status'], 'handoff')
         self.assertEqual(record['fix_rounds'], 0)
         self.assertIn('sign-off hold', record['handoff_reason'].lower())
@@ -811,8 +812,8 @@ class CliTests(Contexts):
         for _ in range(3):
             code, out, output = self.plan({'complete': True, 'matches': [match]})
             self.assertEqual((code, out['count']), (0, 0))
-            self.assertIn('already handoff', json.loads(output.read_text())['skips'][0]['reason'])
-        already_skips = [s for s in self.state_data()['skips'] if 'already handoff' in s.get('reason', '')]
+            self.assertIn('feedback already recorded', json.loads(output.read_text())['skips'][0]['reason'])
+        already_skips = [s for s in self.state_data()['skips'] if 'feedback already recorded' in s.get('reason', '')]
         self.assertEqual(len(already_skips), 1)
 
     def test_signoff_hold_fails_closed_on_inline_comments_or_questions(self):
@@ -822,6 +823,339 @@ class CliTests(Contexts):
                                            [dict(review(), body=hold_body)]))
         self.assertFalse(q.is_signoff_hold([TRIGGER], [dict(review(), body=hold_body + ' Can you also rename this?')]))
         self.assertFalse(q.is_signoff_hold([TRIGGER], [dict(review(), body='Please fix the bug.')]))
+
+    def comment(self, kind, number=52, body='Please add a regression test.', login='alice', user_type='User'):
+        suffix = 'discussion_r' if kind == 'inline' else 'issuecomment-'
+        row = {'id': number, 'user': {'login': login, 'type': user_type}, 'body': body,
+               'html_url': f'{URL}#{suffix}{number}', 'created_at': DATE, 'updated_at': DATE}
+        if kind == 'inline':
+            row['commit_id'] = HEAD
+        return row
+
+    def targeted_plan(self, repository=q.REPOSITORY, number=1):
+        code, report, path = self.plan({'matches': []}, '--repo', repository, '--number', str(number))
+        self.assertEqual(code, 0, report)
+        return json.loads(path.read_text())
+
+    def test_each_feedback_source_can_trigger_without_change_request(self):
+        for kind, endpoint in (('COMMENTED', None), ('inline', 'pulls'), ('comment', 'issues')):
+            with self.subTest(kind=kind):
+                self.github.reviews = []
+                self.github.comments.clear()
+                if endpoint:
+                    self.github.comments[f'repos/{q.REPOSITORY}/{endpoint}/1/comments'] = [self.comment(kind)]
+                else:
+                    self.github.reviews = [review('COMMENTED')]
+                selected, = self.targeted_plan()['matches']
+                self.assertEqual([item['kind'] for item in selected['untouched']], [kind])
+
+    def test_non_actionable_comments_do_not_trigger(self):
+        self.github.reviews = []
+        self.github.comments[f'repos/{q.REPOSITORY}/issues/1/comments'] = [
+            self.comment('comment', 31, login='alchambron'),
+            self.comment('comment', 32, login='codex'),
+            self.comment('comment', 33, login='builder', user_type='Bot'),
+            self.comment('comment', 34, body='Thanks, LGTM.'),
+            self.comment('comment', 35, body='Why is this required?'),
+        ]
+        result = self.targeted_plan()
+        self.assertEqual((result['matches'], result['escalations']), ([], []))
+
+    def test_claimed_ids_dedupe_at_head_even_after_edit_and_another_comment(self):
+        self.github.reviews = []
+        endpoint = f'repos/{q.REPOSITORY}/issues/1/comments'
+        first = self.comment('comment')
+        self.github.comments[endpoint] = [first]
+        row, = self.targeted_plan()['matches']
+        run_dir = ledger.init(self.root/'id-runs')
+        ledger.apply(run_dir, [{'pr': URL, 'create': row}])
+        self.run_dir = run_dir
+        code, result = self.claim(batch=row['feedback_batch'])
+        self.assertEqual(code, 0, result)
+        self.finish(result['token'], {'status': 'analyzed'})
+        first['body'] = 'Please rename this.'
+        self.github.comments[endpoint].append(self.comment('comment', 53))
+        picked = self.targeted_plan()
+        self.assertEqual([i['id'] for i in picked['matches'][0]['untouched']], [53])
+        self.assertEqual(picked['resumes'][0]['batch'], row['feedback_batch'])
+        self.github.pr['head']['sha'] = PUSHED
+        self.assertEqual([i['id'] for i in self.targeted_plan()['matches'][0]['untouched']], [52, 53])
+
+    def test_plan_config_split_off_on_and_stop(self):
+        self.github.reviews = []
+        split = self.comment('inline', body='Please move the Vitest config to a separate PR.')
+        self.github.comments[f'repos/{q.REPOSITORY}/pulls/1/comments'] = [split]
+        off = self.targeted_plan()
+        self.assertEqual(off['matches'], [])
+        self.assertEqual(off['escalations'], [f'enerzam/joulemv#1 {HEAD} reviewer requested a split and auto_split is disabled'])
+        self.assertFalse(self.targeted_plan()['escalations'])
+        q.save(self.state/'config.json', {'auto_split': True})
+        on, = self.targeted_plan()['matches']
+        self.assertTrue(on['auto_split'])
+        self.assertTrue(on['untouched'][0]['splitRequested'])
+        for n in (1601, 1845, 1903, 1905):
+            self.github.add(q.REPOSITORY, n)
+            stop = self.targeted_plan(number=n)
+            self.assertFalse(stop['matches'])
+            self.assertEqual(stop['escalations'], [f'enerzam/joulemv#{n} {HEAD} pr is on the stop list'])
+            self.assertFalse(self.targeted_plan(number=n)['escalations'])
+
+    def test_question_to_alexis_escalates_without_fixing(self):
+        self.github.reviews = []
+        self.github.comments[f'repos/{q.REPOSITORY}/issues/1/comments'] = [
+            self.comment('comment', body='@alchambron, could you decide which option we should ship?')]
+        result = self.targeted_plan()
+        self.assertFalse(result['matches'])
+        self.assertEqual(result['escalations'], [f'enerzam/joulemv#1 {HEAD} reviewer has a question for alexis'])
+
+    def prepare_publication(self, repository, *, draft=False, policy='skip'):
+        # The current head contains Alexis's fix pushed after the review.
+        self.github.pr = pull(repository=repository, draft=draft)
+        if repository != q.REPOSITORY:
+            self.github.other_prs[repository, 1] = self.github.pr
+        checkout = self.root/f'publication-{repository.split("/")[1]}'
+        subprocess.run(['git', 'init', '--quiet', str(checkout)], check=True)
+        subprocess.run(['git', '-C', str(checkout), 'remote', 'add', 'origin',
+                        f'https://github.com/{repository}.git'], check=True)
+        commit = ['git', '-C', str(checkout), '-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.com',
+                  'commit', '--allow-empty', '--quiet', '-m']
+        subprocess.run([*commit, 'reviewed code'], check=True)
+        before = subprocess.check_output(['git', '-C', str(checkout), 'rev-parse', 'HEAD'], text=True).strip()
+        subprocess.run([*commit, 'fix after review'], check=True)
+        head = subprocess.check_output(['git', '-C', str(checkout), 'rev-parse', 'HEAD'], text=True).strip()
+        self.github.pr['head']['sha'] = head
+        self.github.inventory = [self.github.pr]
+        url = pr_url(repository, 1)
+        self.github.other_reviews[f'repos/{repository}/pulls/1/reviews'] = [
+            dict(review(url=url), commit_id=before),
+            # A newer same-head COMMENTED review should not block re-request.
+            dict(review('COMMENTED', number=12, url=url), body='Thanks', commit_id=head),
+        ]
+        self.checkouts[repository] = str(checkout)
+        q.save(self.repos_config, {'repositories': self.checkouts})
+        q.save(self.state/'config.json', {'drafts': policy})
+        selection = self.targeted_plan(repository)
+        if policy == 'skip' and draft:
+            self.assertFalse(selection['matches'])
+            return
+        row, = selection['matches']
+        self.assertEqual((row['headSha'], row['untouched'][0]['feedbackHead']), (head, before))
+        self.run_dir = ledger.init(self.root/'publication-runs')
+        ledger.apply(self.run_dir, [{'pr': url, 'create': row}])
+        analysis, reserved = self.claim(head=head, batch=row['feedback_batch'], repository=repository)
+        self.assertEqual(analysis, 0, reserved)
+        self.assertEqual(self.finish(reserved['token'], {'status': 'analyzed'}), 0)
+        fix, reserved = self.claim('fix', head, batch=row['feedback_batch'], repository=repository)
+        self.assertEqual(fix, 0, reserved)
+        manifest = self.root/'publication.json'
+        q.save(manifest, {
+            'expectedHeadSha': head, 'analyzedAt': '2026-01-02T00:00:00Z',
+            'humanFeedbackSnapshot': q.live_feedback(snapshots, 1, repository=repository,
+                                                      url=url, ignore_known_bots=True),
+            'results': {'review:11': {'outcome': 'already_fixed', 'fixingSha': head,
+                                     'evidence': 'Focused regression passes on current head',
+                                     'reply': 'The preset now round-trips.'}},
+        })
+        return checkout, head, reserved['token'], manifest, row['feedback_batch']
+
+    def publish(self, repository, setup, visible=True, ready=False, move_before_request=False):
+        checkout, _, token, manifest, _ = setup
+        publisher = q.load('queue_integration_publisher', SKILLS/'respond/scripts/publish.py')
+        load = q.load
+        original = f'repos/{repository}/pulls/1'
+        conversation = f'repos/{repository}/issues/1/comments'
+        requests = []
+        posted = self.github.comments.setdefault(conversation, [])
+        pr = self.github.pr
+        pr.setdefault('requested_reviewers', [])
+        children = {f'repos/{repo}/pulls/{number}': child
+                    for (repo, number), child in self.github.other_prs.items() if number != 1}
+
+        def gh(method, path, body=None, paginate=False):
+            if method == 'GET' and path in {original, *children}:
+                return children.get(path, pr)
+            if method == 'GET' and path.endswith('?per_page=100'):
+                return self.github.pages(path.split('?')[0])
+            if method == 'POST' and path == conversation:
+                row = self.comment('comment', 80, body['body'], login='alchambron')
+                posted.append(row)
+                if move_before_request:
+                    pr['head']['sha'] = PUSHED
+                return row
+            if method == 'GET' and path == f'repos/{repository}/issues/comments/80':
+                return posted[-1]
+            target = path.removesuffix('/requested_reviewers')
+            if method == 'POST' and path != target and target in {original, *children}:
+                target_pr = children.get(target, pr)
+                requests.append(body['reviewers'])
+                if visible:
+                    target_pr['requested_reviewers'] = [{'login': 'alice'}]
+                return target_pr
+            raise AssertionError((method, path))
+
+        if ready:
+            cli = ('request-ready', '--repo', repository, '--number', '1', '--host-ready', '--thread', 'later')
+        else:
+            cli = ('publish', '--token', token, '--manifest', str(manifest), '--checkout', str(checkout))
+        with mock.patch.object(publisher, 'gh', side_effect=gh), mock.patch.object(
+            q, 'load', side_effect=lambda name, path: publisher if name == 'respond_queue_publisher' else load(name, path)
+        ):
+            code, result = run('--state', str(self.state), *cli)
+        self.assertEqual(code, 2 if move_before_request else 0, result)
+        return json.loads(result), posted, requests
+
+    def test_already_fixed_replies_and_rerequests_on_all_mapped_repositories(self):
+        for repository in q.DEFAULT_CHECKOUTS:
+            with self.subTest(repository=repository):
+                setup = self.prepare_publication(repository)
+                _, head, token, _, batch = setup
+                result, posted, requests = self.publish(repository, setup)
+                self.assertEqual(requests, [['alice']])
+                self.assertEqual(len(posted), 1)
+                self.assertIn(head, posted[0]['body'])
+                self.assertEqual(result['re_request']['alice']['status'], 'verified')
+                result, posted, requests = self.publish(repository, setup)
+                self.assertEqual((len(posted), requests), (1, []))
+                self.assertEqual(self.finish(token, {'status': 'no_push', 'ci': {'state': 'not_required'}}), 0)
+                record = self.state_data()['batches'][q.batch_key(repository, 1, batch)]
+                self.assertEqual(record['re_request']['alice']['headSha'], head)
+
+    def test_request_recovers_when_head_moves_after_reply(self):
+        setup = self.prepare_publication(q.REPOSITORY)
+        result, posted, calls = self.publish(q.REPOSITORY, setup, move_before_request=True)
+        self.assertIn('remote head moved', result['reason'])
+        self.assertEqual((len(posted), calls), (1, []))
+        self.assertEqual(self.finish(setup[2], {'status': 'no_push', 'ci': {'state': 'not_required'}}), 0)
+        selection = self.targeted_plan()
+        self.assertFalse(selection['matches'])
+        request, = selection['ready_review_requests']
+        self.assertEqual(request['headSha'], PUSHED)
+        result, posted, calls = self.publish(q.REPOSITORY, setup, ready=True)
+        self.assertEqual((len(posted), calls), (1, [['alice']]))
+        self.assertEqual(result['re_request']['alice']['headSha'], PUSHED)
+
+    def test_failed_request_verification_retries_once_and_escalates_once(self):
+        setup = self.prepare_publication(q.REPOSITORY)
+        _, head, _, _, _ = setup
+        result, posted, calls = self.publish(q.REPOSITORY, setup, visible=False)
+        self.assertEqual((len(posted), calls), (1, [['alice'], ['alice']]))
+        self.assertTrue(result['re_request']['alice']['exhausted'])
+        self.assertEqual(result['escalations'], [f'enerzam/joulemv#1 {head} review request verification failed twice'])
+        retry, _, calls = self.publish(q.REPOSITORY, setup, visible=False)
+        self.assertEqual((retry['escalations'], calls), ([], []))
+
+    def test_draft_modes_skip_handle_and_defer_until_ready(self):
+        self.assertIsNone(self.prepare_publication(q.REPOSITORY, draft=True))
+        setup = self.prepare_publication(WEB, draft=True, policy='handle')
+        result, posted, calls = self.publish(WEB, setup)
+        self.assertEqual((len(posted), calls), (1, [['alice']]))
+        self.assertEqual(result['re_request']['alice']['status'], 'verified')
+        self.assertEqual(self.finish(setup[2], {'status': 'no_push', 'ci': {'state': 'not_required'}}), 0)
+
+        setup = self.prepare_publication(UI_REACT, draft=True, policy='handle_no_rerequest')
+        result, posted, calls = self.publish(UI_REACT, setup)
+        self.assertEqual((len(posted), calls), (1, []))
+        self.assertEqual(result['re_request']['alice']['status'], 'deferred_draft')
+        self.assertTrue(self.github.pr['draft'])
+        self.assertEqual(self.finish(setup[2], {'status': 'no_push', 'ci': {'state': 'not_required'}}), 0)
+        result, _, calls = self.publish(UI_REACT, setup, ready=True)
+        self.assertEqual((result['status'], calls), ('deferred_draft', []))
+        self.github.pr['draft'] = False
+        ready, = self.targeted_plan(UI_REACT)['ready_review_requests']
+        self.assertEqual(ready['headSha'], setup[1])
+        result, _, calls = self.publish(UI_REACT, setup, ready=True)
+        self.assertEqual(calls, [['alice']])
+        self.assertEqual(result['re_request']['alice']['status'], 'verified')
+        self.assertFalse(self.state_data()['pending_review_requests'])
+
+    def test_verified_split_requires_enabled_guard_and_requests_both_prs(self):
+        checkout = Path(self.checkouts[q.REPOSITORY])
+
+        def git(*args):
+            return subprocess.check_output(
+                ['git', '-C', str(checkout), '-c', 'user.name=Test', '-c', 'user.email=test@example.test', *args])
+
+        def commit(message):
+            git('add', '-A')
+            git('commit', '-qm', message)
+            return git('rev-parse', 'HEAD').decode().strip()
+
+        config = checkout/'vite.txt'
+        config.write_text('original')
+        base = commit('base')
+        config.write_text('split me')
+        split = commit('only the moved patch')
+        git('checkout', '-q', '--detach', base)
+        config.write_text('split me')
+        (checkout/'unrelated').write_text('stay in the original')
+        original = commit('reviewed head')
+        config.write_text('original')
+        remaining = commit('inverse of the split patch')
+        patch = self.root/'split.patch'
+        patch.write_bytes(git('diff', '--binary', base, split))
+        split_review = dict(review('COMMENTED'), body='Please move the Vite file to a separate PR.', commit_id=original)
+        self.github.reviews = [split_review]
+        self.github.pr['head']['sha'] = original
+        self.github.pr['base']['sha'] = base
+        q.save(self.state/'config.json', {'auto_split': True})
+        row, = self.targeted_plan()['matches']
+        self.run_dir = ledger.init(self.root/'split-runs')
+        ledger.apply(self.run_dir, [{'pr': URL, 'create': row}])
+        batch = row['feedback_batch']
+        code, analysis = self.claim(head=original, batch=batch)
+        self.assertEqual(code, 0, analysis)
+        self.assertEqual(self.finish(analysis['token'], {'status': 'analyzed'}), 0)
+        code, fixer = self.claim('fix', original, batch=batch)
+        self.assertEqual(code, 0, fixer)
+        token = fixer['token']
+        spec = self.root/'split.json'
+        fields = dict(feedbackKey='review:11', baseSha=base, originalSha=original, splitSha=split,
+                      remainingSha=remaining, patch=str(patch))
+        q.save(spec, fields)
+        q.save(self.snapshot, {'humanFeedbackSnapshot': q.live_feedback(
+            snapshots, 1, url=URL, ignore_known_bots=True)})
+        cli = ('--state', str(self.state), 'guard-split', '--token', token, '--head', original,
+               '--snapshot', str(self.snapshot), '--spec', str(spec), '--checkout', str(checkout))
+        q.save(self.state/'config.json', {'auto_split': False})
+        self.assertEqual(run(*cli)[0], 2)
+        q.save(self.state/'config.json', {'auto_split': True})
+        self.assertEqual(run(*cli)[0], 0)
+
+        new_url = pr_url(q.REPOSITORY, 2)
+        self.github.add(q.REPOSITORY, 2)
+        child = self.github.other_prs[q.REPOSITORY, 2]
+        child['head']['sha'] = split
+        child.update(body=f'Follow-up to {URL}', requested_reviewers=[])
+        self.github.pr['head']['sha'] = remaining
+        git('checkout', '-q', '--detach', base)
+        (checkout/'upstream').write_text('base advances after both writes')
+        self.github.pr['base']['sha'] = commit('base advanced')
+        manifest = self.root/'publish-split.json'
+        q.save(manifest, {
+            'expectedHeadSha': remaining, 'analyzedAt': '2026-01-02T00:00:00Z',
+            'humanFeedbackSnapshot': q.live_feedback(snapshots, 1, url=URL, ignore_known_bots=True),
+            'results': {'review:11': {'outcome': 'split', 'fixingSha': remaining,
+                                      'reply': 'Moved the Vite change.', 'evidence': 'Both trees verified',
+                                      'split': {**fields, 'url': new_url}}},
+        })
+        result, posted, calls = self.publish(q.REPOSITORY, (checkout, remaining, token, manifest, batch))
+        self.assertIn(new_url, posted[0]['body'])
+        self.assertEqual(calls, [['alice'], ['alice']])
+        self.assertEqual(result['re_request']['alice']['status'], 'verified')
+        record = self.state_data()['batches'][q.batch_key(q.REPOSITORY, 1, batch)]
+        self.assertEqual(record['split_review_requests']['review:11']['headSha'], split)
+
+    def test_escalations_are_one_lowercase_line_per_reason_pr_and_head(self):
+        first = q.read_state(self.state)
+        for reason, text in q.ESCALATION_REASONS.items():
+            with self.subTest(reason=reason):
+                expected = f'enerzam/joulemv#1 {HEAD} {text}'
+                self.assertEqual(q.escalation(first, reason, q.REPOSITORY, 1, HEAD), expected)
+                self.assertEqual(expected, expected.lower())
+                self.assertIsNone(q.escalation(first, reason, q.REPOSITORY, 1, HEAD))
+                self.assertIsNotNone(q.escalation(first, reason, q.REPOSITORY, 1, PUSHED))
+        with self.assertRaisesRegex(ValueError, 'supported reason'):
+            q.escalation(first, 'infrastructure', q.REPOSITORY, 1, HEAD)
 
     def test_update_from_work_reservation_gates_respond_fixer_and_same_pr(self):
         updater_root = self.root/'update-from-work'

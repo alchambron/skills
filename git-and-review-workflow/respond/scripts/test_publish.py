@@ -17,11 +17,13 @@ BASE = "repos/example/repo"
 
 
 class FakeGitHub:
-    def __init__(self, head="abc", state="open"):
+    def __init__(self, head="abc", state="open", base=BASE, draft=False):
         self.head, self.state = head, state
+        self.base, self.draft = base, draft
         self.issue_comments, self.review_comments, self.reviews = [], [], []
         self.requested, self.calls, self.next_id = [], [], 100
         self.unrequestable = set()
+        self.dropped_requests = {}
 
     def user(self, login, kind="User"):
         return {"login": login, "type": kind}
@@ -30,26 +32,31 @@ class FakeGitHub:
         self.calls.append((method, path))
         if path == "user":
             return {"login": "owner"}
-        if path == f"{BASE}/pulls/7":
-            return {"state": self.state, "head": {"sha": self.head},
+        base = self.base
+        if path == f"{base}/pulls/7":
+            return {"state": self.state, "head": {"sha": self.head}, "draft": self.draft,
+                    "user": self.user("owner"),
                     "requested_reviewers": [{"login": l} for l in self.requested]}
-        if path.startswith(f"{BASE}/issues/7/comments") and method == "GET":
+        if path.startswith(f"{base}/issues/7/comments") and method == "GET":
             return self.issue_comments
-        if path.startswith(f"{BASE}/pulls/7/comments") and method == "GET":
+        if path.startswith(f"{base}/pulls/7/comments") and method == "GET":
             return self.review_comments
-        if path.startswith(f"{BASE}/pulls/7/reviews"):
+        if path.startswith(f"{base}/pulls/7/reviews"):
             return self.reviews
-        if method == "POST" and path == f"{BASE}/issues/7/comments":
+        if method == "POST" and path == f"{base}/issues/7/comments":
             return self.add(self.issue_comments, body)
-        if method == "POST" and path.startswith(f"{BASE}/pulls/7/comments/") and path.endswith("/replies"):
+        if method == "POST" and path.startswith(f"{base}/pulls/7/comments/") and path.endswith("/replies"):
             return self.add(self.review_comments, body)
-        if method == "GET" and path.startswith((f"{BASE}/issues/comments/", f"{BASE}/pulls/comments/")):
+        if method == "GET" and path.startswith((f"{base}/issues/comments/", f"{base}/pulls/comments/")):
             wanted = int(path.rsplit("/", 1)[1])
             return next(c for c in self.issue_comments + self.review_comments if c["id"] == wanted)
-        if method == "POST" and path == f"{BASE}/pulls/7/requested_reviewers":
+        if method == "POST" and path == f"{base}/pulls/7/requested_reviewers":
             for login in body["reviewers"]:
                 if login in self.unrequestable:
                     raise publish.PublishError("Reviews may only be requested from collaborators")
+                if self.dropped_requests.get(login, 0):
+                    self.dropped_requests[login] -= 1
+                    continue
                 self.requested.append(login)
             return {}
         raise AssertionError(f"unexpected {method} {path}")
@@ -205,6 +212,115 @@ class PublishTests(unittest.TestCase):
         self.assertEqual(code, 1)
         self.assertEqual(self.journal()["reviewers"]["bob"]["outcome"], "Blocked")
         self.assertEqual(self.journal()["status"], "blocked")
+
+    def test_strict_rerequests_final_head_reviewer_in_every_queue_repository(self):
+        for repo in ("JouleMV", "WebSynco_React_Front", "WebSynco", "WebSynco_React_Native", "EnerZam_UI_React"):
+            with self.subTest(repo=repo):
+                base = f"repos/EnerZam/{repo}"
+                url = f"https://github.com/EnerZam/{repo}/pull/7"
+                fake = FakeGitHub(base=base)
+                fake.reviews = [{"id": 5, "body": "Please fix this", "user": fake.user("bob"), "commit_id": "abc",
+                                 "state": "COMMENTED", "submitted_at": "2026-10-29T00:00:00Z", "html_url": "r"}]
+                snapshot = build_snapshot(url, "owner", [], [], fake.reviews)
+                path = self.plan(fake, url=url, humanFeedbackSnapshot=snapshot, replies=[], reviewers=["bob"],
+                                 requirePendingReviewers=True)
+                self.assertEqual(self.run_publish(fake, path)[0], 0)
+                journal = json.loads(publish.publication_journal_path(path, url).read_text())
+                self.assertEqual(fake.requested, ["bob"])
+                self.assertTrue(journal["reviewers"]["bob"]["pendingVerified"])
+                self.assertEqual(journal["reviewers"]["bob"]["requestAttempts"], 1)
+
+    def test_strict_reviewer_request_retries_missing_readback(self):
+        fake = FakeGitHub()
+        fake.dropped_requests["alice"] = 1
+        path = self.plan(fake, replies=[], reviewers=["alice"], requirePendingReviewers=True)
+        self.assertEqual(self.run_publish(fake, path)[0], 0)
+        self.assertEqual(fake.calls.count(("POST", f"{BASE}/pulls/7/requested_reviewers")), 2)
+        result = self.journal()["reviewers"]["alice"]
+        self.assertEqual((result["status"], result["requestAttempts"], result["exhausted"]), ("verified", 2, False))
+
+    def test_strict_exhausted_retry_is_durable_and_journaled(self):
+        fake = FakeGitHub()
+        fake.dropped_requests["alice"] = 2
+        path = self.plan(fake, replies=[], reviewers=["alice"], requirePendingReviewers=True)
+        self.assertEqual(self.run_publish(fake, path)[0], 1)
+        data = json.loads(path.read_text())
+        data["analyzedAt"] = "2026-10-30T11:00:00Z"
+        path.write_text(json.dumps(data))
+        self.assertEqual(self.run_publish(fake, path)[0], 1)
+        self.assertEqual(fake.calls.count(("POST", f"{BASE}/pulls/7/requested_reviewers")), 2)
+        result = self.journal()["reviewers"]["alice"]
+        self.assertEqual((result["status"], result["requestAttempts"], result["exhausted"]), ("blocked", 2, True))
+        self.assertFalse(result["pendingVerified"])
+
+    def test_strict_reconciles_an_interrupted_final_attempt(self):
+        fake = FakeGitHub()
+        path = self.plan(fake, replies=[], reviewers=["alice"], requirePendingReviewers=True)
+        plan = publish.load_plan(path)
+        journal = publish.Journal(publish.publication_journal_path(path, URL), plan)
+        journal.record("reviewers", "alice", status="in_flight", requestAttempts=2)
+        self.assertEqual(self.run_publish(fake, path)[0], 1)
+        self.assertFalse([c for c in fake.calls if c[0] == "POST"])
+        self.assertTrue(self.journal()["reviewers"]["alice"]["exhausted"])
+
+    def test_stable_queue_reply_marker_reconciles_after_reanalysis(self):
+        fake = FakeGitHub()
+        self.seed_thread(fake)
+        path = self.plan(fake, reviewers=[], stableReplyMarkers=True)
+        self.assertEqual(self.run_publish(fake, path)[0], 0)
+        self.assertIn("<!-- respond-queue 11 -->", fake.review_comments[-1]["body"])
+        data = json.loads(path.read_text())
+        data["analyzedAt"] = "2026-10-30T11:00:00Z"
+        path.write_text(json.dumps(data))
+        self.assertEqual(self.run_publish(fake, path)[0], 0)
+        self.assertEqual(len(fake.review_comments), 2)
+        self.assertEqual(len(fake.issue_comments), 1)
+        self.assertEqual(self.journal()["replies"]["11"]["outcome"], "existing")
+
+    def test_strict_stops_before_retry_when_new_human_feedback_arrives(self):
+        fake = FakeGitHub()
+        fake.dropped_requests["alice"] = 1
+        path = self.plan(fake, replies=[], reviewers=["alice"], requirePendingReviewers=True)
+
+        def gh(method, endpoint, body=None, paginate=False):
+            result = fake(method, endpoint, body, paginate)
+            if method == "POST":
+                fake.issue_comments.append({"id": 1, "body": "One more change", "user": fake.user("alice"),
+                                            "created_at": "2026-10-30T11:00:00Z", "html_url": "new"})
+            return result
+
+        self.assertEqual(self.run_publish(gh, path)[0], 3)
+        self.assertEqual(fake.calls.count(("POST", f"{BASE}/pulls/7/requested_reviewers")), 1)
+        self.assertEqual(self.journal()["reason"], "human_feedback_changed")
+
+    def test_strict_requests_wait_until_all_replies_in_plan_are_verified(self):
+        fake = FakeGitHub()
+        path = self.plan(fake, requirePendingReviewers=True)
+        self.assertEqual(self.run_publish(fake, path)[0], 1)
+        self.assertEqual(fake.requested, [])
+        self.assertEqual(self.journal()["reviewers"], {})
+
+    def test_strict_pending_request_can_wait_until_draft_is_ready(self):
+        fake = FakeGitHub(draft=True)
+        path = self.plan(fake, replies=[], reviewers=["alice"], requirePendingReviewers=True,
+                         allowDraftReviewRequests=False)
+        self.assertEqual(self.run_publish(fake, path)[0], 3)
+        self.assertEqual(self.journal()["reason"], "draft_pr")
+        self.assertFalse([c for c in fake.calls if c[0] == "POST"])
+        fake.draft = False
+        self.assertEqual(self.run_publish(fake, path)[0], 0)
+        self.assertEqual(fake.requested, ["alice"])
+
+    def test_strict_snapshot_ignores_known_bots_typed_as_users(self):
+        fake = FakeGitHub()
+        snapshot = build_snapshot(URL, "owner", [], [], [], ignore_known_bots=True)
+        path = self.plan(fake, humanFeedbackSnapshot=snapshot, replies=[], reviewers=["alice"],
+                         requirePendingReviewers=True)
+        for id, login in enumerate(("codex", "github-actions", "sentry", "deploy[bot]", "copilot-pull-request-reviewer"), 1):
+            fake.issue_comments.append({"id": id, "body": "Automated feedback", "user": fake.user(login),
+                                        "created_at": "2026-10-30T11:00:00Z", "html_url": str(id)})
+        self.assertEqual(self.run_publish(fake, path)[0], 0)
+        self.assertEqual(fake.requested, ["alice"])
 
     def test_analyzer_report_is_accepted_as_plan(self):
         path = self.dir / "pr-7-analysis.json"
