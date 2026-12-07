@@ -8,14 +8,19 @@ A plan is either an analyzer report (comments with draftReply) or an explicit pl
    "humanFeedbackSnapshot": OBJECT_FROM_feedback_snapshot.py,
    "replies": [{"key": "4426046010", "kind": "inline", "inReplyTo": 4426046010, "body": "..."},
                {"key": "review-5700340832", "kind": "conversation", "body": "..."}],
-   "reviewers": ["login"]}
+   "reviewers": ["login"], "requirePendingReviewers": true,
+   "allowDraftReviewRequests": false, "stableReplyMarkers": true}
 
 For each PR, in order: verify the PR is open at expectedHeadSha; stop as stale if a human
 posted or edited feedback after analysis, or the original feedback snapshot changed;
 post each reply once (a hidden marker makes reruns idempotent)
 and read it back; then request each reviewer unless already requested or already reviewed
-the final head, and read the request back. Every step is journaled before and after the
-write in a repository-qualified journal. Missing snapshots require reconstruction from
+the final head, and read the request back. With requirePendingReviewers, only a pending
+request passes verification, and a failed request or readback gets one durable retry.
+Set allowDraftReviewRequests to false to require a ready PR for strict requests. Use
+stableReplyMarkers only with reply keys that identify an item and its queue batch across
+re-analysis. Every step is journaled before and after the write in a repository-qualified
+journal. Missing snapshots require reconstruction from
 original complete raw evidence or fresh analysis. Retries preserve verified readbacks;
 revised plans archive their previous journal. --dry-run leaves journals unchanged.
 Exit 0 complete, 1 blocked, 3 stale.
@@ -31,7 +36,7 @@ import re
 import subprocess
 import sys
 
-from feedback_snapshot import SnapshotError, build_snapshot
+from feedback_snapshot import SnapshotError, build_snapshot, is_known_bot
 
 URL = re.compile(r"https://github\.com/([A-Za-z0-9-]+)/([A-Za-z0-9_.-]+)/pull/([1-9]\d*)/?")
 KEY = re.compile(r"[A-Za-z0-9._:-]{1,100}")
@@ -39,6 +44,13 @@ KEY = re.compile(r"[A-Za-z0-9._:-]{1,100}")
 
 class PublishError(Exception):
     pass
+
+
+class StalePublication(PublishError):
+    def __init__(self, reason, message, **details):
+        super().__init__(message)
+        self.reason = reason
+        self.details = details
 
 
 def now():
@@ -71,7 +83,9 @@ def gh(method, path, body=None, paginate=False):
     return data
 
 
-def marker(key, analyzed_at):
+def marker(key, analyzed_at, *, stable=False):
+    if stable:
+        return f"<!-- respond-queue {key} -->"
     return f"<!-- respond-all {key} {analyzed_at} -->"
 
 
@@ -130,6 +144,9 @@ def load_plan(path):
     else:
         reviewers = [r if isinstance(r, str) else r["login"] for r in data.get("reviewers", [])
                      if isinstance(r, str) or r.get("request", True)]
+    for field in ("requirePendingReviewers", "allowDraftReviewRequests", "stableReplyMarkers"):
+        if field in data and not isinstance(data[field], bool):
+            raise PublishError(f"{path}: {field} must be a boolean")
     for reply in replies:
         reply["key"] = str(reply.get("key", ""))
         if not KEY.fullmatch(reply["key"]):
@@ -146,6 +163,9 @@ def load_plan(path):
     return {"path": Path(path), "url": url, "repo": f"{owner}/{repo}", "number": int(number),
             "head": head, "analyzedAt": analyzed_at, "replies": replies,
             "humanFeedbackSnapshot": data.get("humanFeedbackSnapshot"),
+            "requirePendingReviewers": data.get("requirePendingReviewers", False),
+            "allowDraftReviewRequests": data.get("allowDraftReviewRequests", True),
+            "stableReplyMarkers": data.get("stableReplyMarkers", False),
             "reviewers": list(dict.fromkeys(reviewers))}
 
 
@@ -172,6 +192,9 @@ class Journal:
                 if not archive.exists():
                     archive.write_bytes(raw)
                 self.data["history"] = [*self.data["history"], str(archive)]
+                if plan.get("requirePendingReviewers") and previous.get("expectedHeadSha") == plan["head"]:
+                    self.data["reviewers"] = {login: item for login, item in previous.get("reviewers", {}).items()
+                                              if "requestAttempts" in item}
 
     def record(self, section, key, **fields):
         self.data[section].setdefault(key, {}).update(fields, at=now())
@@ -190,58 +213,138 @@ class Journal:
         os.replace(temporary, self.path)
 
 
-def human_after(items, viewer, since, date_key):
+def human_after(items, viewer, since, date_key, *, ignore_known_bots=False):
     cutoff = timestamp(since)
     return [item.get("html_url") for item in items
             if (item.get("user") or {}).get("type") == "User"
             and item["user"]["login"].casefold() != viewer.casefold()
+            and (not ignore_known_bots or not is_known_bot(item["user"]))
             and any(timestamp(value) > cutoff for value in (
                 item.get(date_key), item.get("updated_at")) if value)]
 
 
-def publish(plan, viewer, dry_run, journal_dir):
+def checked_pull(plan, viewer, *, allow_draft=True):
+    pull = gh("GET", f"repos/{plan['repo']}/pulls/{plan['number']}")
+    if pull["state"] != "open":
+        reason = f"PR is {pull['state']}"
+        raise StalePublication(reason, reason)
+    observed_head = pull["head"]["sha"]
+    if observed_head != plan["head"]:
+        raise StalePublication("head_moved", f"head moved to {observed_head[:8]}; re-analyze",
+                               observedHeadSha=observed_head)
+    if plan.get("requirePendingReviewers") and (pull.get("user") or {}).get("login", "").casefold() != viewer.casefold():
+        raise StalePublication("author_mismatch", "current viewer is not the PR author")
+    if not allow_draft and pull.get("draft") is not False:
+        raise StalePublication("draft_pr", "reviewer request requires a ready PR")
+    return pull
+
+
+def require_snapshot(plan):
+    expected_snapshot = plan.get("humanFeedbackSnapshot")
+    if not isinstance(expected_snapshot, dict) or expected_snapshot.get("schemaVersion") != 1:
+        raise StalePublication("missing_feedback_snapshot",
+                               "missing humanFeedbackSnapshot; reconstruct from original analysis evidence")
+    return expected_snapshot
+
+
+def checked_feedback(plan, viewer):
+    expected_snapshot = require_snapshot(plan)
+    base, number = f"repos/{plan['repo']}", plan["number"]
+    ignore_known_bots = expected_snapshot.get("ignoreKnownBots") is True
+    issue_comments = gh("GET", f"{base}/issues/{number}/comments?per_page=100", paginate=True)
+    review_comments = gh("GET", f"{base}/pulls/{number}/comments?per_page=100", paginate=True)
+    reviews = gh("GET", f"{base}/pulls/{number}/reviews?per_page=100", paginate=True)
+    try:
+        observed_snapshot = build_snapshot(plan["url"], viewer, issue_comments, review_comments, reviews,
+                                           ignore_known_bots=ignore_known_bots)
+    except SnapshotError as error:
+        raise StalePublication("unverifiable_feedback", f"cannot verify human feedback: {error}",
+                               error=str(error)) from error
+    if expected_snapshot != observed_snapshot:
+        raise StalePublication("human_feedback_changed", "human feedback changed since analysis; re-analyze")
+    newer = []
+    for items, date_key in ((issue_comments, "created_at"), (review_comments, "created_at"), (reviews, "submitted_at")):
+        newer.extend(human_after(items, viewer, plan["analyzedAt"], date_key,
+                                 ignore_known_bots=ignore_known_bots))
+    if newer:
+        raise StalePublication("new_human_feedback",
+                               f"{len(newer)} human item(s) after analysis; re-analyze: {newer[0]}",
+                               newFeedback=newer)
+    return issue_comments, review_comments, reviews
+
+
+def pending_reviewer(pull, login):
+    return any(user["login"].casefold() == login.casefold() for user in pull["requested_reviewers"])
+
+
+def ensure_pending_reviewer(plan, viewer, login, journal, dry_run, before_write=None):
+    head = plan["head"]
+    endpoint = f"repos/{plan['repo']}/pulls/{plan['number']}/requested_reviewers"
+    allow_draft = plan.get("allowDraftReviewRequests", True)
+    previous = journal.data["reviewers"].get(login, {})
+    attempts = previous.get("requestAttempts", 0)
+    error = previous.get("error") or "request not visible on readback"
+    pull = checked_pull(plan, viewer, allow_draft=allow_draft)
+    outcome = "Already requested" if pending_reviewer(pull, login) else None
+    if dry_run and not outcome:
+        return "dry_run", "would request"
+
+    while not outcome and attempts < 2:
+        checked_feedback(plan, viewer)
+        pull = checked_pull(plan, viewer, allow_draft=allow_draft)
+        if pending_reviewer(pull, login):
+            outcome = "Already requested"
+            break
+        if before_write is not None:
+            before_write()
+        attempts += 1
+        journal.record("reviewers", login, status="in_flight", headSha=head, requestAttempts=attempts,
+                       pendingVerified=False, exhausted=False)
+        try:
+            gh("POST", endpoint, {"reviewers": [login]})
+        except (PublishError, subprocess.TimeoutExpired, json.JSONDecodeError) as write_error:
+            error = str(write_error)
+        else:
+            error = "request not visible on readback"
+        try:
+            after = checked_pull(plan, viewer, allow_draft=allow_draft)
+            if pending_reviewer(after, login):
+                outcome = "Requested"
+                break
+        except StalePublication:
+            raise
+        except (PublishError, subprocess.TimeoutExpired, json.JSONDecodeError, KeyError) as readback_error:
+            error = str(readback_error)
+        journal.record("reviewers", login, status="blocked", outcome="Blocked", error=error,
+                       exhausted=attempts == 2)
+    if not outcome:
+        journal.record("reviewers", login, status="blocked", outcome="Blocked", headSha=head,
+                       requestAttempts=attempts, pendingVerified=False, exhausted=True, error=error)
+        return "blocked", f"Blocked: {error}"
+    journal.record("reviewers", login, status="verified", outcome=outcome, headSha=head,
+                   requestAttempts=attempts, pendingVerified=True, exhausted=False, error=None)
+    return "verified", outcome
+
+
+def publish(plan, viewer, dry_run, journal_dir, *, before_write=None):
     repo, number, head = plan["repo"], plan["number"], plan["head"]
     base = f"repos/{repo}"
     journal = Journal(publication_journal_path(plan["path"], plan["url"], journal_dir), plan,
                       readonly=dry_run)
     lines = []
     tag = f"{repo}#{number}"
-
-    expected_snapshot = plan.get("humanFeedbackSnapshot")
-    if not isinstance(expected_snapshot, dict) or expected_snapshot.get("schemaVersion") != 1:
-        journal.finish("stale", reason="missing_feedback_snapshot")
-        return 3, [f"{tag}\tstale\tmissing humanFeedbackSnapshot; reconstruct from original analysis evidence"]
-
-    pull = gh("GET", f"{base}/pulls/{number}")
-    if pull["state"] != "open":
-        journal.finish("stale", reason=f"PR is {pull['state']}")
-        return 3, [f"{tag}\tstale\tPR is {pull['state']}"]
-    if pull["head"]["sha"] != head:
-        journal.finish("stale", reason="head_moved", observedHeadSha=pull["head"]["sha"])
-        return 3, [f"{tag}\tstale\thead moved to {pull['head']['sha'][:8]}; re-analyze"]
-
-    issue_comments = gh("GET", f"{base}/issues/{number}/comments?per_page=100", paginate=True)
-    review_comments = gh("GET", f"{base}/pulls/{number}/comments?per_page=100", paginate=True)
-    reviews = gh("GET", f"{base}/pulls/{number}/reviews?per_page=100", paginate=True)
     try:
-        observed_snapshot = build_snapshot(plan["url"], viewer, issue_comments, review_comments, reviews)
-    except SnapshotError as error:
-        journal.finish("stale", reason="unverifiable_feedback", error=str(error))
-        return 3, [f"{tag}\tstale\tcannot verify human feedback: {error}"]
-    if expected_snapshot != observed_snapshot:
-        journal.finish("stale", reason="human_feedback_changed")
-        return 3, [f"{tag}\tstale\thuman feedback changed since analysis; re-analyze"]
-    newer = (human_after(issue_comments, viewer, plan["analyzedAt"], "created_at")
-             + human_after(review_comments, viewer, plan["analyzedAt"], "created_at")
-             + human_after(reviews, viewer, plan["analyzedAt"], "submitted_at"))
-    if newer:
-        journal.finish("stale", reason="new_human_feedback", newFeedback=newer)
-        return 3, [f"{tag}\tstale\t{len(newer)} human item(s) after analysis; re-analyze: {newer[0]}"]
+        require_snapshot(plan)
+        checked_pull(plan, viewer)
+        issue_comments, review_comments, reviews = checked_feedback(plan, viewer)
+    except StalePublication as error:
+        journal.finish("stale", reason=error.reason, **error.details)
+        return 3, [f"{tag}\tstale\t{error}"]
 
     blocked = 0
     for reply in plan["replies"]:
         key = reply["key"]
-        mark = marker(key, plan["analyzedAt"])
+        mark = marker(key, plan["analyzedAt"], stable=plan.get("stableReplyMarkers", False))
         pool = review_comments if reply["kind"] == "inline" else issue_comments
         existing = next((c for c in pool if c["user"]["login"] == viewer and mark in (c.get("body") or "")), None)
         if existing:
@@ -256,6 +359,8 @@ def publish(plan, viewer, dry_run, journal_dir):
         if dry_run:
             lines.append(f"{tag}\treply {key}\twould post {reply['kind']}")
             continue
+        if before_write is not None:
+            before_write()
         body = reply["body"].rstrip() + "\n\n" + mark
         journal.record("replies", key, status="in_flight", kind=reply["kind"])
         try:
@@ -275,8 +380,22 @@ def publish(plan, viewer, dry_run, journal_dir):
             journal.record("replies", key, status="blocked", error=str(error))
             lines.append(f"{tag}\treply {key}\tblocked\t{error}")
 
-    for login in plan["reviewers"]:
-        if login == viewer:
+    strict = plan.get("requirePendingReviewers")
+    reviewers = plan["reviewers"]
+    if strict and blocked:
+        lines.append(f"{tag}\treviewers\tBlocked until replies are verified")
+        reviewers = []
+    for login in reviewers:
+        if login.casefold() == viewer.casefold():
+            continue
+        if strict:
+            try:
+                status, outcome = ensure_pending_reviewer(plan, viewer, login, journal, dry_run, before_write)
+            except StalePublication as error:
+                journal.finish("stale", reason=error.reason, **error.details)
+                return 3, [*lines, f"{tag}\tstale\t{error}"]
+            blocked += status == "blocked"
+            lines.append(f"{tag}\treviewer {login}\t{outcome}")
             continue
         requested = {u["login"] for u in gh("GET", f"{base}/pulls/{number}")["requested_reviewers"]}
         if login in requested:

@@ -30,7 +30,7 @@
       "path": "git-and-review-workflow/review-queue"
     },
     "respond": {
-      "version": "1.1.0",
+      "version": "1.2.0",
       "path": "git-and-review-workflow/respond"
     },
     "respond-all": {
@@ -38,7 +38,7 @@
       "path": "git-and-review-workflow/respond-all"
     },
     "respond-queue": {
-      "version": "1.5.1",
+      "version": "1.6.0",
       "path": "git-and-review-workflow/respond-queue"
     },
     "update-from-work": {

@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Fail-closed response queue planning, durable reservations and digest export.
 
-No command dispatches agents or mutates GitHub; SKILL.md owns orchestration.
+SKILL.md owns dispatch and pushes. Publication commands use respond’s verified publisher.
 
 Batch states: queued -> active(analysis) -> analyzed -> active(fix) ->
 waiting_ci -> ci_settled -> active(fix) ... ; a fix without a push finishes
@@ -19,7 +19,6 @@ from pathlib import Path
 import re
 import subprocess
 import sys
-import tempfile
 import uuid
 from datetime import date, datetime, timezone
 from zoneinfo import ZoneInfo
@@ -27,6 +26,23 @@ from zoneinfo import ZoneInfo
 ROOT = Path(__file__).resolve().parents[1]
 REPOSITORY = 'EnerZam/JouleMV'
 LOGIN = 'alchambron'
+DEFAULT_DRAFTS = 'skip'
+DRAFT_MODES = ('skip', 'handle', 'handle_no_rerequest')
+DEFAULT_AUTO_SPLIT = False
+STOP_PRS = frozenset(f'{REPOSITORY}#{n}' for n in (1601, 1845, 1903, 1905))
+ESCALATION_REASONS = {
+    'conflicting_feedback': 'reviewers gave conflicting requests',
+    'product_decision': 'feedback needs a product or design decision',
+    'question_for_author': 'reviewer has a question for alexis',
+    'out_of_scope': 'requested change is outside this pr and cannot be split safely',
+    'rounds_exhausted': 'two fixer rounds exhausted',
+    'pr_ci_failed': 'ci still fails for a pr-caused reason after two fixer rounds',
+    'merge_conflict': 'merge conflict cannot be resolved safely',
+    'stop_list': 'pr is on the stop list',
+    'mixed_stack': 'stack ownership is mixed or ambiguous',
+    'request_failed': 'review request verification failed twice',
+    'split_disabled': 'reviewer requested a split and auto_split is disabled',
+}
 TORONTO = ZoneInfo('America/Toronto')
 DEFAULT_STATE = Path.home()/'.codex/review-state/respond-queue'
 REVIEW_STATE = DEFAULT_STATE.with_name('review-queue')
@@ -86,6 +102,9 @@ def load(name, path):
     return module
 
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+publication = load('respond_queue_publication', Path(__file__).with_name('publication.py'))
+feedback = importlib.import_module('feedback')
 shared_slots = load('review_response_shared_slots', Path(__file__).with_name('shared_slots.py'))
 
 
@@ -126,6 +145,18 @@ def read_json(path, default):
         return json.loads(path.read_text(encoding='utf-8'))
     except FileNotFoundError:
         return default
+
+
+def load_policy(root, config=None):
+    path = Path(config).expanduser() if config else root/'config.json'
+    values = json.loads(path.read_text()) if config else read_json(path, {})
+    if not isinstance(values, dict) or set(values) - {'drafts', 'auto_split'}:
+        raise ValueError(f'{path} accepts only drafts and auto_split')
+    drafts = values.get('drafts', DEFAULT_DRAFTS)
+    auto_split = values.get('auto_split', DEFAULT_AUTO_SPLIT)
+    if drafts not in DRAFT_MODES or type(auto_split) is not bool:
+        raise ValueError(f'{path} needs drafts={DRAFT_MODES} and boolean auto_split')
+    return {'drafts': drafts, 'auto_split': auto_split}
 
 
 def load_checkout_map(config=None):
@@ -194,7 +225,7 @@ def exclusions(root, state, review_policy):
 
 
 def require_not_excluded(root, state, review_policy, repository, number):
-    if pr_key(repository, number) in exclusions(root, state, review_policy):
+    if pr_key(repository, number) in STOP_PRS | exclusions(root, state, review_policy):
         raise ValueError(EXCLUSION_REASON)
 
 
@@ -291,12 +322,12 @@ def current_requests(reviews):
     return [r for r in latest.values() if r['state'] == 'CHANGES_REQUESTED']
 
 
-def require_eligible_pr(pr, repository, checkout_map):
+def require_eligible_pr(pr, repository, checkout_map, drafts=DEFAULT_DRAFTS):
     require_mapped(repository, checkout_map)
     base_repo = ((pr.get('base') or {}).get('repo') or {}).get('full_name') or ''
     if base_repo.casefold() != repository.casefold():
         raise ValueError(f'PR base repository does not match {repository}')
-    if (pr.get('state') != 'open' or pr.get('draft') or
+    if (pr.get('state') != 'open' or (pr.get('draft') and drafts == 'skip') or
             (pr.get('user') or {}).get('login', '').casefold() != LOGIN):
         raise ValueError(f'expected an open, non-draft {repository} PR authored by {LOGIN}')
 
@@ -368,23 +399,49 @@ def stack_members(pr, inventory=None):
     return [by_number[n] for n in sorted(group)]
 
 
-def snapshot(number, triggers=None, *, repository=REPOSITORY, checkout_map=None):
-    mapping = DEFAULT_CHECKOUTS if checkout_map is None else checkout_map
-    require_mapped(repository, mapping)
+def feedback_inventory(repository, number):
+    base = f'repos/{repository}'
+    return (pages(f'{base}/pulls/{number}/reviews'),
+            pages(f'{base}/pulls/{number}/comments'),
+            pages(f'{base}/issues/{number}/comments'))
+
+
+def select_feedback(repository, number, snapshotter):
+    return feedback.select_feedback(*feedback_inventory(repository, number),
+                                    is_known_bot=snapshotter.is_known_bot)
+
+
+def validate_triggers(triggers, current):
+    available = {feedback.feedback_key(row): row for row in current}
+    for row in triggers:
+        live = available.get(feedback.feedback_key(row))
+        if not live or any(live.get(k) != row.get(k) for k in ('kind', 'date', 'author', 'url', 'body')):
+            raise ValueError('batch trigger changed or is no longer actionable; refresh analysis')
+
+
+def snapshot(number, triggers, *, repository, checkout_map, drafts, snapshotter):
     pr = api(f'repos/{repository}/pulls/{number}')
     if pr.get('number') != number:
         raise ValueError('PR number does not match the requested number')
-    require_eligible_pr(pr, repository, mapping)
-    reviews = pages(f'repos/{repository}/pulls/{number}/reviews')
-    requests = eligible(pr, reviews, stack_members(pr), triggers, repository=repository, checkout_map=mapping)
-    return pr, requests
+    require_eligible_pr(pr, repository, checkout_map, drafts)
+    stack = stack_members(pr)
+    if any((p.get('user') or {}).get('login', '').casefold() != LOGIN for p in stack):
+        raise ValueError('mixed or unknown stack ownership')
+    if not triggers:
+        return pr
+    if all('id' in row for row in triggers):
+        validate_triggers(triggers, select_feedback(repository, number, snapshotter))
+    else:
+        # Resume reservations created before feedback IDs were stored.
+        eligible(pr, pages(f'repos/{repository}/pulls/{number}/reviews'), stack, triggers,
+                 repository=repository, checkout_map=checkout_map)
+    return pr
 
 
-def live_feedback(snapshotter, number, *, repository=REPOSITORY, url=None):
-    return snapshotter.build_snapshot(url or pull_url(repository, number), LOGIN,
-                                      pages(f'repos/{repository}/issues/{number}/comments'),
-                                      pages(f'repos/{repository}/pulls/{number}/comments'),
-                                      pages(f'repos/{repository}/pulls/{number}/reviews'))
+def live_feedback(snapshotter, number, *, repository=REPOSITORY, url=None, ignore_known_bots=False):
+    reviews, inline, issue = feedback_inventory(repository, number)
+    return snapshotter.build_snapshot(url or pull_url(repository, number), LOGIN, issue, inline, reviews,
+                                      ignore_known_bots=ignore_known_bots)
 
 
 def frozen_snapshot(path):
@@ -395,8 +452,12 @@ def frozen_snapshot(path):
     return data
 
 
-def batch_id(items):
-    return hashlib.sha256(json.dumps(sorted((i['url'], i['date']) for i in items)).encode()).hexdigest()
+def batch_id(items, head=None):
+    if items and all('id' in item for item in items):
+        payload = [head, sorted(feedback.feedback_key(item) for item in items)]
+    else:
+        payload = sorted((item['url'], item['date']) for item in items)
+    return hashlib.sha256(json.dumps(payload).encode()).hexdigest()
 
 
 def ledger_entry(ledger_module, run_dir, number, batch, *, repository=REPOSITORY):
@@ -405,14 +466,15 @@ def ledger_entry(ledger_module, run_dir, number, batch, *, repository=REPOSITORY
     entry = next((row for key, row in entries.items() if key.casefold() == url), None)
     if not entry:
         raise ValueError('PR missing from respond ledger')
-    if batch_id(entry.get('untouched', [])) != batch:
+    if batch_id(entry.get('untouched', []), entry.get('initialHeadSha')) != batch:
         raise ValueError('batch does not match frozen respond ledger')
     return entry
 
 
 def read_state(root):
     state = read_json(root/'state.json', {'schema_version': 2})
-    for key, value in (('jobs', {}), ('batches', {}), ('skips', []), ('pending_digest_dates', [])):
+    for key, value in (('jobs', {}), ('batches', {}), ('skips', []), ('pending_digest_dates', []),
+                       ('escalations', {}), ('pending_review_requests', {})):
         state.setdefault(key, value)
     version = state.get('schema_version', 1)
     if version == 2:
@@ -498,13 +560,22 @@ def active_jobs(state):
 
 
 def reserve(state, phase, number, head, batch, run_dir, thread, host_ready, *,
-            state_root, repository=REPOSITORY):
+            state_root, repository=REPOSITORY, items=()):
     if not host_ready:
         raise ValueError('Mac busy, offline or status unknown')
     shared_slots.check_capacity(state_root, 'respond-queue', phase, number, active_jobs(state), repository=repository)
     identity = pr_fields(repository, number)
     key = batch_key(repository, number, batch)
     prior = state['batches'].get(key)
+    if items and all('id' in item for item in items):
+        claimed = {feedback.feedback_key(item) for item in items}
+        for other_key, other in state['batches'].items():
+            if (other_key != key and other.get('pr_key') == identity['pr_key']
+                    and head in (other.get('head'), other.get('initial_head'))
+                    and claimed.intersection(other.get('feedback_ids', []))):
+                raise ValueError('feedback id already claimed at this head; resume saved run')
+    else:
+        claimed = set()
     if prior and prior['status'] in TERMINAL:
         raise ValueError('feedback batch already terminal')
     if phase == 'fix':
@@ -525,7 +596,8 @@ def reserve(state, phase, number, head, batch, run_dir, thread, host_ready, *,
     elif prior and prior['status'] not in ('queued', 'analyzed'):
         raise ValueError(f'analysis not allowed while batch is {prior["status"]}')
     record = state['batches'].setdefault(key, dict(copy.deepcopy(BATCH_DEFAULTS), **identity,
-                                                   feedback_batch=batch, head=head, status='queued'))
+                                                   feedback_batch=batch, head=head, initial_head=head, status='queued',
+                                                   run_dir=str(run_dir), feedback_ids=sorted(claimed)))
     if phase == 'fix':
         record['fix_rounds'] += 1
     token = uuid.uuid4().hex
@@ -543,6 +615,11 @@ def finish(state, token, outcome, cleanup):
         raise ValueError('reservation already finished')
     if not cleanup:
         raise ValueError('verify worker and runtime cleanup before release')
+    if job.get('purpose') == 'draft_review_request':
+        if outcome.get('status') != 'no_push' or outcome.get('commits') or outcome.get('reason_code'):
+            raise ValueError('draft request cleanup requires no_push and no commits or escalation')
+        job.update(status='finished', finished_at=stamp())
+        return
     record = state['batches'][job['batch_key']]
     status = outcome.get('status')
     allowed = {'analysis': ('analyzed', 'handoff', 'skipped'),
@@ -569,7 +646,7 @@ def finish(state, token, outcome, cleanup):
         record[field].extend(outcome.get(field, []))
     if status == 'waiting_ci' or (status == 'handoff' and outcome.get('head') in commits):
         record['head'] = outcome['head']
-    if 're_request' in outcome:
+    if 're_request' in outcome and not record.get('feedback_ids'):
         record['re_request'] = outcome['re_request']
     if isinstance(ci, dict):
         record['ci'] = ci
@@ -633,6 +710,9 @@ def complete(state, number, batch, entry, settled, *, repository=REPOSITORY):
     head = entry.get('currentHeadSha') or entry.get('publishedHeadSha') or entry.get('initialHeadSha')
     if entry.get('status') == 'skipped' or head != record['head'] or not settled(entry):
         raise ValueError('completion requires a matching settled respond ledger on the recorded head')
+    if record.get('feedback_ids') and (not record.get('publication_settled')
+                                       or record.get('publication_head') != record['head']):
+        raise ValueError('completion requires the queue publication readbacks for this batch')
     record.update(status='completed', updated_at=stamp())
 
 
@@ -675,6 +755,8 @@ def digest(state, day=None):
     payload = {'schema_version': 2, 'generated_at': stamp(),
                'prs': prs, 'handoffs_by_kind': handoffs_grouped(prs),
                'reservations': reservations, 'skips': skips,
+               'escalations': [row['line'] for row in state.get('escalations', {}).values()
+                               if day is None or digest_date(row['at']) == day],
                'source': 'Recorded evidence; not a live CI refresh'}
     if day is not None:
         payload['date'] = day.isoformat()
@@ -702,6 +784,8 @@ def digest_markdown(data):
             lines.extend([f'## {title}', ''])
             lines.extend(_pr_line(r) for r in rows)
             lines.append('')
+    if data.get('escalations'):
+        lines.extend(['## Escalations', '', *data['escalations'], ''])
     other = [r for r in data.get('prs', []) if r.get('status') != 'handoff']
     if other:
         lines.extend(['## Completed and in progress', ''])
@@ -754,100 +838,420 @@ def skip_row(url, reason, **details):
     return {**pr_fields(*url_identity(url)), 'url': url, 'reason': reason, **details}
 
 
-def discover_feedback(args, collector, repositories, excluded):
-    """Scope metadata first so excluded PRs never reach individual collection."""
-    candidates, skipped = {}, []
-    inventory = collector.discover(LOGIN, repositories) if repositories else []
-    for pr in inventory:
-        repository, number = url_identity(pr['url'])
-        if repository not in repositories or (args.number is not None and number != args.number):
+def escalation(state, code, repository, number, head):
+    if code not in ESCALATION_REASONS or not SHA.fullmatch(head or ''):
+        raise ValueError('escalation requires a supported reason and exact head')
+    key = f'{pr_key(repository, number)}:{head}:{code}'
+    if key in state['escalations']:
+        return None
+    line = f'{pr_key(repository, number).lower()} {head} {ESCALATION_REASONS[code]}'
+    state['escalations'][key] = dict(line=line, at=stamp(), **pr_fields(repository, number), head=head)
+    return line
+
+
+def not_claimed(state, row):
+    """Preserve same-head batch ownership even when a wake adds another item."""
+    all_items = row['untouched']
+    records = [(key, r) for key, r in state['batches'].items() if r.get('pr_key') == row['pr_key']]
+    # A verified reply settles that version across later pushes. Unfinished
+    # feedback can be verified again at a genuinely different head.
+    settled = {f'{item["url"]}@{item["date"]}' for _, r in records
+               for item in r.get('addressed', {}).values()}
+    seen, resumes = set(), []
+    ids = {feedback.feedback_key(item) for item in all_items}
+    for key, record in records:
+        if row['headSha'] not in (record.get('initial_head'), record.get('head')):
             continue
-        if pr_key(repository, number) in excluded:
-            skipped.append(skip_row(pr['url'], EXCLUSION_REASON))
-        else:
-            candidates[pr['url'].casefold()] = pr['url']
+        owned = set(record.get('feedback_ids', []))
+        matching = owned & ids
+        if not owned and key == batch_key(row['repository'], row['number'], batch_id([
+            {k: v for k, v in item.items() if k != 'id'} for item in all_items
+        ])):
+            matching = ids
+        if matching:
+            seen.update(matching)
+            if record['status'] not in TERMINAL:
+                resumes.append(dict(batch=record['feedback_batch'], head=record['head'],
+                                    status=record['status'], run_dir=record.get('run_dir'),
+                                    **pr_fields(row['repository'], row['number'])))
+    return [item for item in all_items if feedback.feedback_key(item) not in seen
+            and f'{item["url"]}@{item["date"]}' not in settled], resumes
 
+
+def plan(args, collector, history, checkout_map, repository, snapshotter, policy):
+    repositories = [repository] if repository else [repo for repo in checkout_map if repo in DEFAULT_CHECKOUTS]
+    for repo in repositories:
+        require_mapped(repo, checkout_map)
+    if repository and args.number:
+        candidates = [pull_url(repository, args.number)]
+    else:
+        candidates = [pr['url'] for pr in collector.discover(LOGIN, repositories)] if repositories else []
+    state = read_state(args.state)
+    excluded = exclusions(args.state, state, args.review_skip_prs)
+    stack_inventories, checkouts = {}, {}
+    rows, skipped, pings, resumes, ready_requests = [], [], [], [], []
+    history_state = history.read_state(history.state_dir())
     report = {'viewer': LOGIN, 'scanned': 0, 'matches': [], 'excluded': [], 'complete': True}
-    if candidates:
-        with tempfile.TemporaryDirectory() as directory:
-            raw = Path(directory)/'discovery.json'
-            command = [sys.executable, str(args.respond_all/'scripts/collect_feedback.py'), '--out', str(raw)]
-            for url in candidates.values():
-                command.extend(['--pr', url])
-            subprocess.run(command, check=True)
-            report = json.loads(raw.read_text())
-        if not report.get('complete'):
-            raise ValueError('incomplete discovery')
-        if any(match['url'].casefold() not in candidates for match in report['matches']):
-            raise ValueError('collector returned a PR outside the scoped discovery')
+    for url in dict.fromkeys(candidates):
+        repo, number = url_identity(url)
+        if repo not in repositories or (args.number is not None and number != args.number):
+            continue
+        identity = pr_fields(repo, number)
+        explicit_stop = identity['pr_key'] in STOP_PRS
+        if identity['pr_key'] in excluded and not explicit_stop:
+            skipped.append(skip_row(url, EXCLUSION_REASON))
+            continue
+        pr = api(f'repos/{repo}/pulls/{number}')
+        if pr.get('number') != number:
+            raise ValueError('PR number does not match the requested number')
+        try:
+            require_eligible_pr(pr, repo, checkout_map, 'handle' if explicit_stop else policy['drafts'])
+        except ValueError as exc:
+            skipped.append(skip_row(url, str(exc), head=pr['head']['sha']))
+            continue
+        report['scanned'] += 1
+        items = select_feedback(repo, number, snapshotter)
+        pending = state['pending_review_requests'].get(identity['pr_key'])
+        if not items and not pending:
+            skipped.append(skip_row(url, 'no current actionable human feedback'))
+            continue
+        head = pr['head']['sha']
+        if explicit_stop:
+            rows.append((None, 'stop_list', url, head))
+            continue
+        if repo not in stack_inventories:
+            stack_inventories[repo] = pages(f'repos/{repo}/pulls?state=open')
+        try:
+            stack = stack_members(pr, stack_inventories[repo])
+        except ValueError:
+            rows.append((None, 'mixed_stack', url, head))
+            continue
+        if any((p.get('user') or {}).get('login', '').casefold() != LOGIN for p in stack):
+            rows.append((None, 'mixed_stack', url, head))
+            continue
+        if pending and not pr.get('draft'):
+            ready_requests.append({**identity, 'url': url, 'headSha': head})
+        if not items:
+            continue
+        if repo not in checkouts:
+            checkouts[repo] = resolve_checkout(repo, checkout_map)
+        checkout, error = checkouts[repo]
+        if error:
+            skipped.append(skip_row(url, error, head=head))
+            continue
+        match = {**identity, 'url': url, 'title': pr.get('title'), 'headSha': head,
+                 'checkout': checkout, 'labels': [label['name'] for label in pr.get('labels', [])],
+                 'draft': bool(pr.get('draft')), 'drafts': policy['drafts'], 'auto_split': policy['auto_split'],
+                 'signal': 'actionable', 'feedback': items[-1], 'untouched': items}
+        report['matches'].append(match)
+        rows.append((match, None, url, head))
     save(args.state/'discovery.json', report)
-    return report, skipped
-
-
-def record_plan(args, planned, skipped):
+    remaining = []
     with locked(args.state) as state:
         excluded = exclusions(args.state, state, args.review_skip_prs)
-        remaining = []
-        for row, is_hold in planned:
-            identity = pr_fields(row['repository'], row['number'])
-            key = batch_key(row['repository'], row['number'], row['feedback_batch'])
-            existing = state['batches'].get(key)
+        for row, code, url, head in rows:
+            repo, number = url_identity(url)
+            if code:
+                line = escalation(state, code, repo, number, head)
+                if line:
+                    pings.append(line)
+                skipped.append(skip_row(url, ESCALATION_REASONS[code], head=head))
+                continue
             if row['pr_key'] in excluded:
-                reason = EXCLUSION_REASON
-            elif existing:
-                status = existing.get('status', 'recorded')
-                reason = (f'unchanged feedback batch; already {status}' if is_hold or status in TERMINAL
-                          else 'unchanged feedback batch; resume saved run')
-            elif is_hold:
-                state['batches'][key] = dict(
-                    copy.deepcopy(BATCH_DEFAULTS), **identity,
-                    feedback_batch=row['feedback_batch'], head=row['headSha'], status='handoff',
-                    handoff_reason=HOLD_REASON, handoff_kind='external_hold', updated_at=stamp(),
+                skipped.append(skip_row(url, EXCLUSION_REASON, head=head))
+                continue
+            items, resume = not_claimed(state, row)
+            resumes.extend(resume)
+            # The legacy publisher recorded completed feedback and explicit skips.
+            # Keep its history for previously seen items; never use author pushes
+            # or approval status as a substitute for per-item verification.
+            handled = set(history_state['prs'].get(url, {}).get('handled', []))
+            items = [item for item in items if history.item_key(item) not in handled]
+            if not items:
+                if row['untouched']:
+                    skipped.append(skip_row(url, 'resume saved run' if resume else 'feedback already recorded', head=head))
+                continue
+            # Route explicit author questions and disabled splits to one durable
+            # escalation. Keep other findings runnable in the same wake.
+            actionable = []
+            for item in items:
+                code = ('question_for_author' if item.get('decisionQuestion') else
+                        'split_disabled' if item.get('splitRequested') and not policy['auto_split'] else None)
+                if code:
+                    line = escalation(state, code, repo, number, head)
+                    if line:
+                        pings.append(line)
+                else:
+                    actionable.append(item)
+            wrapper_ids = {item.get('reviewId') for item in actionable if item['kind'] == 'inline'}
+            blocked_ids = {item.get('reviewId') for item in items if item not in actionable and item['kind'] == 'inline'}
+            actionable = [item for item in actionable if not (
+                item.get('reviewWrapper') and item['id'] in blocked_ids - wrapper_ids)]
+            if not actionable:
+                continue
+            batch = batch_id(actionable, head)
+            hold = is_signoff_hold(actionable, [{'html_url': item['url'], 'body': item['body']}
+                                                for item in actionable if item['kind'] == 'CHANGES_REQUESTED'])
+            if hold:
+                state['batches'][batch_key(repo, number, batch)] = dict(
+                    copy.deepcopy(BATCH_DEFAULTS), **pr_fields(repo, number), feedback_batch=batch,
+                    head=head, initial_head=head, status='handoff', handoff_reason=HOLD_REASON,
+                    handoff_kind='external_hold', feedback_ids=[feedback.feedback_key(i) for i in actionable],
+                    updated_at=stamp(),
                 )
-                reason = HOLD_REASON
-                try_export_today(args.state, state)
+                skipped.append(skip_row(url, HOLD_REASON, head=head))
             else:
-                remaining.append(row)
-                continue
-            skipped.append(skip_row(row['url'], reason, head=row['headSha']))
+                remaining.append({**row, 'untouched': actionable, 'feedback': actionable[-1], 'feedback_batch': batch})
         add_skips(state, ({**s, 'at': stamp(), 'command': 'plan'} for s in skipped), dedupe=True)
-    return remaining
+    save(args.output, {**report, 'matches': remaining, 'skips': skipped,
+                       'resumes': resumes, 'ready_review_requests': ready_requests, 'escalations': pings})
+    return {'selection': str(args.output), 'count': len(remaining), 'escalations': pings}
 
 
-def plan(args, collector, history, checkout_map, repository):
-    repositories = [repository] if repository else [repo for repo in checkout_map if repo in DEFAULT_CHECKOUTS]
-    if repository:
-        require_mapped(repository, checkout_map)
-    excluded = exclusions(args.state, read_state(args.state), args.review_skip_prs)
-    discovery, skipped = discover_feedback(args, collector, repositories, excluded)
-    # History is replaced atomically. Planning only needs a coherent read.
-    filtered, dropped = history.filter_discovery(discovery, history.read_state(history.state_dir()))
-    skipped.extend(skip_row(row['url'], row['reason']) for row in dropped)
-    planned, checkouts = [], {}
-    excluded = exclusions(args.state, read_state(args.state), args.review_skip_prs)
-    for match in filtered['matches']:
-        repo, number = url_identity(match['url'])
-        identity = pr_fields(repo, number)
-        if identity['pr_key'] in excluded:
-            skipped.append(skip_row(match['url'], EXCLUSION_REASON))
+def verify_job(args, token, head, expected, checkout_map, policy, history, snapshotter):
+    state = read_state(args.state)
+    job = state['jobs'].get(token)
+    if not job or job['status'] != 'active' or job['phase'] != 'fix':
+        raise ValueError('mutation requires active fixer reservation')
+    repository, number = job['repository'], job['number']
+    require_not_excluded(args.state, state, args.review_skip_prs, repository, number)
+    batch = state['batches'][job['batch_key']]['feedback_batch']
+    entry = ledger_entry(history.ledger, job['run_dir'], number, batch, repository=repository)
+    pr = snapshot(number, entry['untouched'], repository=repository, checkout_map=checkout_map,
+                  drafts=policy['drafts'], snapshotter=snapshotter)
+    if pr['head']['sha'] != head:
+        raise ValueError('remote head moved; stop mutation')
+    if url_identity(expected['url']) != (repository, number):
+        raise ValueError('feedback snapshot belongs to a different PR')
+    if live_feedback(snapshotter, number, repository=repository, url=expected['url'],
+                     ignore_known_bots=expected.get('ignoreKnownBots', False)) != expected:
+        raise ValueError('human feedback changed since analysis; stop mutation')
+    with locked(args.state) as state:
+        require_not_excluded(args.state, state, args.review_skip_prs, repository, number)
+        if state['jobs'].get(token) != job:
+            raise ValueError('reservation changed during guard; stop mutation')
+    return job, entry, pr
+
+
+def publish_batch(args, checkout_map, policy, history, snapshotter):
+    manifest = json.loads(args.manifest.read_text())
+    head = manifest['expectedHeadSha']
+    expected = frozen_snapshot(args.manifest)
+    guard = lambda: verify_job(args, args.token, head, expected, checkout_map, policy, history, snapshotter)
+    job, entry, pr = guard()
+    repo, number = job['repository'], job['number']
+    items = {feedback.feedback_key(item): item for item in entry['untouched']}
+    rows = publication.validate_manifest(manifest, items, ESCALATION_REASONS, args.checkout, head, policy)
+    publisher = load('respond_queue_publisher', args.respond/'scripts/publish.py')
+    batch = read_state(args.state)['batches'][job['batch_key']]
+    path = Path(job['run_dir'])/'queue-publication'/repo/str(number)/batch['feedback_batch']
+    replies, reviewers, pings = {}, set(), []
+    blocked = False
+
+    def escalate(code):
+        with locked(args.state) as state:
+            line = escalation(state, code, repo, number, head)
+        if line:
+            pings.append(line)
+
+    def record(item_key, result, split=None):
+        with locked(args.state) as state:
+            current = state['batches'][job['batch_key']]
+            addressed = current.setdefault('addressed', {})
+            if not addressed.get(item_key, {}).get('reply'):
+                addressed[item_key] = result
+            if result['reply']:
+                if result['reply'] not in current['replies']:
+                    current['replies'].append(result['reply'])
+                defer_request(state, job['pr_key'], items[item_key]['author'], job['batch_key'])
+                if split:
+                    defer_request(state, pr_key(repo, split[1]['number']), items[item_key]['author'],
+                                  job['batch_key'], split_key=item_key)
+
+    def request(reviewer, url, target_number, target_head, target, *, allow_draft, split_key=None):
+        key = pr_key(repo, target_number)
+        with locked(args.state) as state:
+            current = state['batches'][job['batch_key']]
+            previous = (current.get('split_review_requests', {}).get(split_key, {}) if split_key
+                        else current['re_request'].get(reviewer, {}))
+            if previous.get('headSha') == target_head and (
+                    previous.get('pendingVerified') or previous.get('exhausted')):
+                return previous
+            pending = defer_request(state, key, reviewer, job['batch_key'], split_key=split_key)
+        result = publication.publish_action(
+            publisher, request_path(args.state, repo, target_number, pending, target_head),
+            f'reviewer-{reviewer.casefold()}', url, target_head, target, reviewers=[reviewer],
+            viewer=LOGIN, allow_draft=allow_draft, before_write=guard)
+        readback = reviewer_readback(result, reviewer)
+        with locked(args.state) as state:
+            if readback.get('exhausted'):
+                line = escalation(state, 'request_failed', repo, target_number, target_head)
+                if line:
+                    pings.append(line)
+            if readback.get('exhausted') or readback.get('status') == 'verified':
+                settle_pending(state, key, reviewer.casefold(), readback)
+        return readback
+
+    for key, row in rows.items():
+        item = items[key]
+        outcome = row['outcome']
+        if outcome == 'escalate':
+            escalate(row['reasonCode'])
             continue
-        try:
-            pr, requests = snapshot(number, match['untouched'], repository=repo, checkout_map=checkout_map)
-            if repo not in checkouts:
-                checkouts[repo] = resolve_checkout(repo, checkout_map)
-            checkout, error = checkouts[repo]
-            if error:
-                skipped.append(skip_row(match['url'], error, status='needs_attention',
-                                        ping=f"{identity['pr_key']} requires a local checkout. {error}."))
+        if outcome == 'no_change':
+            record(key, {'url': item['url'], 'date': item['date'], 'reply': None, 'outcome': outcome})
+            continue
+        if outcome == 'covered':
+            continue
+        if outcome == 'split':
+            guard()
+            split = publication.verify_split(row, pr, args.checkout, api, repo, LOGIN, job['head'])
+        else:
+            split = None
+        existing = batch.get('addressed', {}).get(key)
+        if existing and existing.get('reply'):
+            replies[key] = existing['reply']
+        else:
+            guard()
+            reply = publication.reply_for(item, row, repo)
+            result = publication.publish_action(publisher, path, key, entry['url'], head, manifest,
+                                                replies=[reply], viewer=LOGIN, before_write=guard)
+            readback = result.get('replies', {}).get(reply['key'], {})
+            if result['status'] == 'stale' or readback.get('status') != 'verified':
+                blocked = True
                 continue
-            row = {**match, **identity, 'feedback_batch': batch_id(match['untouched']),
-                   'headSha': pr['head']['sha'], 'checkout': checkout}
-            planned.append((row, is_signoff_hold(match['untouched'], requests)))
-        except ValueError as exc:
-            skipped.append(skip_row(match['url'], str(exc)))
-    remaining = record_plan(args, planned, skipped)
-    save(args.output, {**filtered, 'matches': remaining, 'skips': skipped})
-    return {'selection': str(args.output), 'count': len(remaining)}
+            replies[key] = readback['url']
+            record(key, {'url': item['url'], 'date': item['date'], 'reply': readback['url']}, split)
+        reviewers.add(item['author'])
+        if split:
+            guard()
+            split_url, split_pr = split
+            observed_head = split_pr['head']['sha']
+            target = publication.review_target(snapshotter, live_feedback, split_url, repo,
+                                               split_pr['number'], observed_head)
+            readback = request(item['author'], split_url, split_pr['number'], observed_head, target,
+                               allow_draft=False, split_key=key)
+            if not readback.get('exhausted') and readback.get('status') != 'verified':
+                blocked = True
+
+    requests = {}
+    # Materialize the union from verified replies, including a replay after a
+    # crash between publication and the final checkpoint.
+    for login in sorted(reviewers, key=str.casefold):
+        _, _, current_pr = guard()
+        if current_pr.get('draft') and policy['drafts'] == 'handle_no_rerequest':
+            with locked(args.state) as state:
+                defer_request(state, job['pr_key'], login, job['batch_key'])
+            requests[login] = {'status': 'deferred_draft', 'headSha': head}
+            continue
+        readback = request(login, entry['url'], number, head, manifest, allow_draft=policy['drafts'] == 'handle')
+        requests[login] = readback
+        if not readback.get('exhausted') and readback.get('status') != 'verified':
+            blocked = True
+    with locked(args.state) as state:
+        record = state['batches'][job['batch_key']]
+        record['re_request'].update(requests)
+        record['publication_head'] = head
+        needs_decision = any(row['outcome'] == 'escalate' for row in rows.values()) or any(
+            r.get('exhausted') for r in (*requests.values(), *record.get('split_review_requests', {}).values()))
+        record['publication_settled'] = not blocked and not needs_decision
+    status = 'retry' if blocked else 'needs_decision' if needs_decision else 'published'
+    return {'status': status, 'replies': replies,
+            're_request': requests, 'escalations': pings}
+
+
+def reviewer_readback(result, login):
+    if result['status'] == 'stale':
+        return {'status': 'stale', 'reason': result.get('reason')}
+    return result.get('reviewers', {}).get(login, {'status': result['status']})
+
+
+def defer_request(state, key, login, batch, *, split_key=None):
+    pending = state['pending_review_requests'].setdefault(key, {})
+    row = pending.setdefault(login.casefold(), {
+        'login': login, 'request_id': uuid.uuid4().hex, 'targets': [], 'at': stamp(),
+    })
+    target = {'batch': batch, 'split_key': split_key}
+    if target not in row['targets']:
+        row['targets'].append(target)
+    return row
+
+
+def request_path(root, repository, number, row, head):
+    return root/'review-requests'/repository/str(number)/row['request_id']/head
+
+
+def settle_pending(state, key, login, readback):
+    pending = state['pending_review_requests'].get(key, {})
+    row = pending.pop(login, None)
+    if row:
+        for target in row['targets']:
+            batch = state['batches'].get(target['batch'])
+            if not batch:
+                continue
+            if target['split_key']:
+                batch.setdefault('split_review_requests', {})[target['split_key']] = readback
+            else:
+                batch['re_request'][row['login']] = readback
+    if not pending:
+        state['pending_review_requests'].pop(key, None)
+
+
+def request_ready(args, repository, number, checkout_map, snapshotter):
+    identity = pr_fields(repository, number)
+    key = identity['pr_key']
+    require_mapped(repository, checkout_map)
+    if not args.host_ready:
+        raise ValueError('Mac busy, offline or status unknown')
+    token = uuid.uuid4().hex
+    with locked(args.state) as state:
+        require_not_excluded(args.state, state, args.review_skip_prs, repository, number)
+        pending = dict(state['pending_review_requests'].get(key, {}))
+        if not pending:
+            return {'status': 'nothing_pending', 'escalations': []}
+        shared_slots.check_capacity(args.state, 'respond-queue', 'fix', number, active_jobs(state),
+                                    repository=repository)
+        state['jobs'][token] = dict(token=token, **identity, phase='fix', status='active',
+                                    thread=args.thread, started_at=stamp(), purpose='draft_review_request')
+    pings, requests = [], {}
+    try:
+        publisher = load('respond_queue_publisher', args.respond/'scripts/publish.py')
+        pr = snapshot(number, [], repository=repository, checkout_map=checkout_map,
+                      drafts='handle', snapshotter=snapshotter)
+        if pr.get('draft'):
+            return {'status': 'deferred_draft', 'escalations': []}
+        head = pr['head']['sha']
+        url = pull_url(repository, number)
+        target = publication.review_target(snapshotter, live_feedback, url, repository, number, head)
+        def guard_ready():
+            with locked(args.state) as state:
+                require_not_excluded(args.state, state, args.review_skip_prs, repository, number)
+                if state['jobs'].get(token, {}).get('status') != 'active':
+                    raise ValueError('draft review request reservation changed')
+            current = snapshot(number, [], repository=repository, checkout_map=checkout_map,
+                               drafts='handle', snapshotter=snapshotter)
+            if current.get('draft') or current['head']['sha'] != head:
+                raise ValueError('draft status or head changed; retry on a later wake')
+
+        for login, row in pending.items():
+            guard_ready()
+            path = request_path(args.state, repository, number, row, head)
+            result = publication.publish_action(
+                publisher, path, f'reviewer-{login}', url, head, target,
+                reviewers=[row['login']], viewer=LOGIN, allow_draft=False, before_write=guard_ready)
+            readback = reviewer_readback(result, row['login'])
+            requests[row['login']] = readback
+            with locked(args.state) as state:
+                if readback.get('exhausted'):
+                    line = escalation(state, 'request_failed', repository, number, head)
+                    if line:
+                        pings.append(line)
+                if readback.get('status') == 'verified' or readback.get('exhausted'):
+                    settle_pending(state, key, login, readback)
+        return {'status': 'recorded', 're_request': requests, 'escalations': pings}
+    finally:
+        with locked(args.state) as state:
+            state['jobs'][token].update(status='finished', finished_at=stamp())
 
 
 def main(argv=None):
@@ -855,6 +1259,7 @@ def main(argv=None):
     parser.add_argument('--respond-all', type=Path, default=ROOT.parent/'respond-all')
     parser.add_argument('--respond', type=Path, default=ROOT.parent/'respond')
     parser.add_argument('--state', type=Path, default=DEFAULT_STATE)
+    parser.add_argument('--config', help='Override the respond-queue config.json')
     parser.add_argument('--repos-config', type=Path, help='Override the shared review-queue repository map')
     parser.add_argument('--review-skip-prs', type=Path, help='Override the read-only review-queue skip policy')
     sub = parser.add_subparsers(dest='command', required=True)
@@ -872,6 +1277,20 @@ def main(argv=None):
     p = sub.add_parser('guard'); p.add_argument('--token', required=True); p.add_argument('--head', required=True)
     p.add_argument('--snapshot', type=Path, required=True,
                    help='analysis/publication plan or snapshot file holding the original humanFeedbackSnapshot')
+    p = sub.add_parser('guard-split')
+    p.add_argument('--token', required=True)
+    p.add_argument('--head', required=True)
+    p.add_argument('--snapshot', type=Path, required=True)
+    p.add_argument('--spec', type=Path, required=True)
+    p.add_argument('--checkout', type=Path, required=True)
+    p = sub.add_parser('publish'); p.add_argument('--token', required=True)
+    p.add_argument('--manifest', type=Path, required=True)
+    p.add_argument('--checkout', type=Path, required=True)
+    p = sub.add_parser('request-ready')
+    p.add_argument('--repo', default=REPOSITORY)
+    p.add_argument('--number', type=int, required=True)
+    p.add_argument('--host-ready', action='store_true')
+    p.add_argument('--thread', required=True)
     p = sub.add_parser('finish'); p.add_argument('--token', required=True)
     p.add_argument('--outcome', type=Path, required=True); p.add_argument('--cleanup-verified', action='store_true')
     p = sub.add_parser('observe-ci', parents=[per_pr])
@@ -881,6 +1300,7 @@ def main(argv=None):
     p = sub.add_parser('handoff', parents=[per_pr])
     p.add_argument('--reason', required=True)
     p.add_argument('--kind', choices=HANDOFF_KINDS)
+    p.add_argument('--reason-code', choices=ESCALATION_REASONS)
     d = sub.add_parser('digest').add_mutually_exclusive_group()
     d.add_argument('--date', type=date.fromisoformat)
     d.add_argument('--retry-pending', action='store_true')
@@ -918,8 +1338,12 @@ def main(argv=None):
             return 0
         if args.command == 'handoff':
             with locked(args.state) as state:
+                record = batch_record(state, repository, number, args.batch)
                 handoff(state, number, args.batch, args.reason, args.kind, repository=repository)
+                line = escalation(state, args.reason_code, repository, number, record['head']) if args.reason_code else None
                 try_export_today(args.state, state)
+            if line:
+                print(line)
             return 0
         if args.command == 'complete':
             _, history, _ = companions(args.respond_all, args.respond)
@@ -937,14 +1361,29 @@ def main(argv=None):
                 if job:
                     identity = pr_fields(job['repository'], job['number'])
                 finish(state, args.token, outcome, args.cleanup_verified)
+                line = None
+                if outcome.get('reason_code'):
+                    if outcome['status'] != 'handoff':
+                        raise ValueError('escalation reason requires a handoff')
+                    record = state['batches'][job['batch_key']]
+                    line = escalation(state, outcome['reason_code'], job['repository'], job['number'], record['head'])
                 try_export_today(args.state, state)
+            if line:
+                print(line)
             return 0
         checkout_map = load_checkout_map(args.repos_config)
+        policy = load_policy(args.state, args.config)
         collector, history, snapshotter = companions(args.respond_all, args.respond)
         if api('user').get('login', '').casefold() != LOGIN:
             raise ValueError('authenticated account must be alchambron')
         if args.command == 'plan':
-            print(json.dumps(plan(args, collector, history, checkout_map, repository))); return 0
+            print(json.dumps(plan(args, collector, history, checkout_map, repository, snapshotter, policy))); return 0
+        if args.command == 'publish':
+            result = publish_batch(args, checkout_map, policy, history, snapshotter)
+            print(json.dumps(result)); return 3 if result['status'] == 'retry' else 0
+        if args.command == 'request-ready':
+            print(json.dumps(request_ready(args, repository, number, checkout_map, snapshotter)))
+            return 0
         if args.command == 'claim':
             if not args.host_ready:
                 raise ValueError('Mac busy, offline or status unknown')
@@ -954,37 +1393,32 @@ def main(argv=None):
             if error:
                 raise ValueError(error)
             entry = ledger_entry(history.ledger, args.run_dir, number, args.batch, repository=repository)
-            pr, _ = snapshot(number, entry['untouched'], repository=repository, checkout_map=checkout_map)
+            pr = snapshot(number, entry['untouched'], repository=repository, checkout_map=checkout_map,
+                          drafts=policy['drafts'], snapshotter=snapshotter)
             if pr['head']['sha'] != args.head:
                 raise ValueError('head moved; refresh analysis')
             with locked(args.state) as state:
                 require_not_excluded(args.state, state, args.review_skip_prs, repository, number)
                 token = reserve(state, args.phase, number, args.head, args.batch, args.run_dir.resolve(),
-                                args.thread, args.host_ready, state_root=args.state, repository=repository)
+                                args.thread, args.host_ready, state_root=args.state, repository=repository,
+                                items=entry['untouched'])
             print(json.dumps({'token': token})); return 0
-        # guard: read the reservation, verify GitHub without holding the lock, then recheck.
-        state = read_state(args.state)
-        job = state['jobs'].get(args.token)
+        # Resolve identity for diagnostics even when eligibility fails.
+        job = read_state(args.state)['jobs'].get(args.token)
         if job:
-            repository, number = job['repository'], job['number']
-            identity = pr_fields(repository, number)
-        if not job or job['status'] != 'active' or job['phase'] != 'fix':
-            raise ValueError('mutation requires active fixer reservation')
-        require_not_excluded(args.state, state, args.review_skip_prs, repository, number)
-        expected = frozen_snapshot(args.snapshot)
-        if url_identity(expected.get('url')) != (repository, number):
-            raise ValueError('frozen feedback snapshot belongs to a different PR')
-        batch = job['batch_key'].split(':', 1)[1]
-        entry = ledger_entry(history.ledger, job['run_dir'], number, batch, repository=repository)
-        pr, _ = snapshot(number, entry['untouched'], repository=repository, checkout_map=checkout_map)
-        if pr['head']['sha'] != args.head:
-            raise ValueError('remote head moved; stop mutation')
-        if live_feedback(snapshotter, number, repository=repository, url=expected['url']) != expected:
-            raise ValueError('human feedback changed since analysis; stop mutation')
-        with locked(args.state) as state:
-            require_not_excluded(args.state, state, args.review_skip_prs, repository, number)
-            if state['jobs'].get(args.token) != job:
-                raise ValueError('reservation changed during guard; stop mutation')
+            identity = pr_fields(job['repository'], job['number'])
+        job, entry, pr = verify_job(args, args.token, args.head, frozen_snapshot(args.snapshot),
+                                    checkout_map, policy, history, snapshotter)
+        if args.command == 'guard-split':
+            spec = json.loads(args.spec.read_text())
+            item = next((i for i in entry['untouched'] if 'id' in i
+                         and feedback.feedback_key(i) == spec['feedbackKey']), None)
+            if not policy['auto_split'] or not item or not item.get('splitRequested'):
+                raise ValueError('split requires auto_split and a frozen explicit reviewer request')
+            if args.head != job['head']:
+                raise ValueError('split writes require the original claimed head; re-analyze the moved head')
+            trees = publication.check_split_patch(spec, pr, args.checkout, job['repository'], job['head'])
+            print(json.dumps({'eligible': True, 'head': args.head, **trees})); return 0
         print(json.dumps({'eligible': True, 'head': args.head})); return 0
     except Exception as exc:
         failure = {**identity, 'reason': str(exc)}

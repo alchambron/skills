@@ -13,14 +13,24 @@ import argparse
 import hashlib
 import json
 from pathlib import Path
+import re
 import sys
+
+BOT_LOGIN = re.compile(
+    r'^(?:github-actions|codex|openai-codex|copilot|github-copilot|sentry|vercel|coderabbit(?:ai)?|dependabot|renovate)(?:$|[-_])'
+)
 
 
 class SnapshotError(ValueError):
     pass
 
 
-def build_snapshot(url, viewer, issue_comments, review_comments, reviews):
+def is_known_bot(user):
+    login = (user.get("login") or "").casefold()
+    return user.get("type") == "Bot" or login.endswith("[bot]") or bool(BOT_LOGIN.match(login))
+
+
+def build_snapshot(url, viewer, issue_comments, review_comments, reviews, *, ignore_known_bots=False):
     if not isinstance(viewer, str) or not viewer:
         raise SnapshotError("A nonempty author login is required")
     rows = []
@@ -37,7 +47,8 @@ def build_snapshot(url, viewer, issue_comments, review_comments, reviews):
             user = item.get("user")
             if not isinstance(user, dict) or not user.get("login") or not user.get("type"):
                 raise SnapshotError(f"Cannot identify the author of {kind} feedback {item.get('id')}")
-            if user["type"] == "Bot" or user["login"].casefold() == viewer.casefold():
+            if (user["type"] == "Bot" or user["login"].casefold() == viewer.casefold()
+                    or (ignore_known_bots and is_known_bot(user))):
                 continue
             if user["type"] != "User":
                 raise SnapshotError(f"Unknown actor type in {kind} feedback {item.get('id')}")
@@ -61,8 +72,11 @@ def build_snapshot(url, viewer, issue_comments, review_comments, reviews):
         counts[kind] = count
     rows.sort(key=lambda row: (row["kind"], row["id"]))
     canonical = json.dumps(rows, sort_keys=True, ensure_ascii=False, separators=(",", ":"))
-    return {"schemaVersion": 1, "url": url, "viewer": viewer.casefold(), "counts": counts,
-            "sha256": hashlib.sha256(canonical.encode()).hexdigest()}
+    snapshot = {"schemaVersion": 1, "url": url, "viewer": viewer.casefold(), "counts": counts,
+                "sha256": hashlib.sha256(canonical.encode()).hexdigest()}
+    if ignore_known_bots:
+        snapshot["ignoreKnownBots"] = True
+    return snapshot
 
 
 def read_pages(path):
@@ -82,12 +96,14 @@ def main():
     parser.add_argument("--viewer", required=True)
     parser.add_argument("--raw", type=Path, required=True)
     parser.add_argument("--out", type=Path)
+    parser.add_argument("--ignore-known-bots", action="store_true")
     args = parser.parse_args()
     try:
         snapshot = build_snapshot(args.url, args.viewer,
                                   read_pages(args.raw / "issue-comments.json"),
                                   read_pages(args.raw / "review-comments.json"),
-                                  read_pages(args.raw / "reviews.json"))
+                                  read_pages(args.raw / "reviews.json"),
+                                  ignore_known_bots=args.ignore_known_bots)
         text = json.dumps(snapshot, sort_keys=True) + "\n"
         if args.out:
             args.out.write_text(text)

@@ -10,6 +10,8 @@ Own exactly one PR's approved code change and authorized publication in an isola
 6. **Publish when authorized.** Run `publish.py PREFIX-publish.json`. It verifies feedback freshness, posts idempotently, reads back replies/requests and records a namespaced journal. Exit 3 is stale: return its reason. Re-analysis uses fresh evidence and revised drafts; a new snapshot alone must not bless old drafts. Legacy reports can reconstruct snapshots only from their original complete raw evidence.
 7. **Checkpoint once.** Record report/journal paths, head, focused evidence and remaining actions through `ledger.py apply`. Return `PR URL, head SHA, pushed yes|no, publish complete|blocked|stale|not authorized, journal PATH, remaining objections or none`.
 
+For respond-queue, follow its publication policy. `requirePendingReviewers: true` verifies `requested_reviewers` on the exact head, including when the reviewer already reviewed that head. The journal records `pendingVerified`, `requestAttempts`, and `exhausted` for each reviewer. `allowDraftReviewRequests: false` restricts requests to ready PRs. `stableReplyMarkers: true` uses the reply key as the idempotency marker across re-analysis, so reply keys must incorporate the queue batch and feedback item.
+
 Finish with verified authorized actions or a concrete handoff for every outstanding step. Publication is distinct from passing CI and human approval.
 
 ## Follow-up rounds

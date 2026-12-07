@@ -35,7 +35,7 @@ With a run ledger, render via `render_report.py --run-dir RUN_DIR`; for a single
 - No code change: the parent runs `publish.py REPORT.json [...]` for the covered PRs together.
 - Code change: the fixer writes its publication plan with the original `humanFeedbackSnapshot`, pushes when authorized, runs the shared publisher and records the returned journal path.
 - The publisher blocks moved heads, new/edited human feedback and missing snapshots. Re-analyze stale feedback and revise drafts; preserve original raw evidence for safe legacy migration. Replay the same plan after an uncertain write, so hidden markers prevent duplicate replies.
-- Re-request original human reviewers whose feedback was addressed, change-request reviewers included. Preserve pending requests and skip reviewers already satisfied at the final head. Bot review stays separate from human approval.
+- Re-request original human reviewers whose feedback was addressed, change-request reviewers included. Preserve pending requests. Standalone plans skip reviewers already satisfied at the final head. Respond-queue plans require a pending request readback, including after a review on the final head. Bot review stays separate from human approval.
 - The parent links each pushed PR immediately, watches it through supported T3 tools, and ends the turn while waiting. Follow returned notifications; batch settled CI failures and actionable feedback into one follow-up round. Repository CI policy governs validation. PRs with no push get no watcher. Stop all watches before final handback.
 
 Resolve threads only when authorized and verified. Replies still accompany implemented fixes. This workflow alone does not authorize merging.

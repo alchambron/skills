@@ -6,7 +6,7 @@
       "maximum_exclusive": "2.0.0"
     },
     "respond": {
-      "minimum": "1.0.0",
+      "minimum": "1.2.0",
       "maximum_exclusive": "2.0.0"
     }
   }
