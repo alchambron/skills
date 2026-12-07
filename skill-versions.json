@@ -48,6 +48,10 @@
     "pr-performance-impact": {
       "version": "2.0.0",
       "path": "git-and-review-workflow/pr-performance-impact"
+    },
+    "joulemv-sql-style": {
+      "version": "1.0.0",
+      "path": "database-conventions/joulemv-sql-style"
     }
   }
 }
