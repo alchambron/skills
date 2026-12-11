@@ -1,0 +1,4 @@
+interface:
+  display_name: "Ticket Status"
+  short_description: "Show PR status and who acts next for each ticket"
+  default_prompt: "Use $ticket-status to show the live PR status, author, and next owner for each ticket in my screenshot or list."
