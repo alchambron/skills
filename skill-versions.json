@@ -17,6 +17,10 @@
       "version": "1.0.0",
       "path": "git-and-review-workflow/github-inline-review"
     },
+    "pre-review": {
+      "version": "1.0.0",
+      "path": "git-and-review-workflow/pre-review"
+    },
     "joulemv-code-review": {
       "version": "1.0.0",
       "path": "git-and-review-workflow/joulemv-code-review"

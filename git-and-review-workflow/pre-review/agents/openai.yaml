@@ -1,0 +1,4 @@
+interface:
+  display_name: "JouleMV Pre-Review"
+  short_description: "Check JouleMV changes before opening a pull request"
+  default_prompt: "Use $pre-review to review my local JouleMV changes against their intended base and report findings without editing or publishing."
