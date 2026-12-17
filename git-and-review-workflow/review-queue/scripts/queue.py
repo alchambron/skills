@@ -4,6 +4,7 @@ import argparse
 import copy
 import datetime as dt
 from fractions import Fraction
+import hashlib
 import importlib.util
 from itertools import count
 import json
@@ -19,6 +20,8 @@ from queue_digest import DEFAULT_REPOSITORY, digest_date, export, review_result,
 LOGIN = 'alchambron'
 ROOT = Path(__file__).resolve().parents[1]
 DEFAULT_STATE = Path.home() / '.codex/review-state/review-queue'
+# The owner's Air uses this shared policy in place of both remote exclusion lists.
+AIR_STATE = Path('/Users/alchambron/.codex/review-state/review-queue')
 REPORT = Path('report/scenario-guide.html')
 SUMMARY = Path('report/summary.md')
 SHA = re.compile(r'[0-9a-f]{40}')
@@ -31,6 +34,7 @@ DEFAULT_CHECKOUTS = {
     'EnerZam/WebSynco_React_Native': '/Users/alchambron/Documents/Projects/WebSynco/WebSynco_React_Native',
 }
 SKIP_LIMIT = 200
+EXCLUSION_REASON = 'excluded by the local review-queue policy'
 LOOP_THRESHOLD = Fraction(3, 4)
 REVIEW_ID_RE = re.compile(r'#pullrequestreview-([0-9]+)\Z', re.IGNORECASE)
 
@@ -362,6 +366,36 @@ def parse_pr_key(key):
     if not sep or not num.isdigit():
         raise ValueError(f'invalid PR key: {key!r}')
     return normalize_repo(repo), int(num)
+
+
+def load_exclusions(root):
+    if root is None:
+        return set()
+    root = Path(root).resolve()
+    path = root / 'skip-prs.json'
+    try:
+        data = json.loads(path.read_text(encoding='utf-8'))
+    except FileNotFoundError:
+        if root == AIR_STATE.resolve() or path.is_symlink():
+            raise ValueError(f'missing required review exclusions: {path}')
+        return set()
+    entries = data.get('skip_prs') if isinstance(data, dict) else None
+    if not isinstance(entries, list):
+        raise ValueError(f'{path} must contain a skip_prs list of owner/repo#number strings')
+    exclusions = set()
+    for entry in entries:
+        if not isinstance(entry, str):
+            raise ValueError(f'{path} contains an invalid PR key: {entry!r}')
+        repository, number = parse_pr_key(entry)
+        if number < 1:
+            raise ValueError(f'{path} contains an invalid PR key: {entry!r}')
+        exclusions.add(pr_key(repository, number).casefold())
+    return exclusions
+
+
+def require_not_excluded(root, repository, number):
+    if pr_key(repository, number).casefold() in load_exclusions(root):
+        raise ValueError(EXCLUSION_REASON)
 
 
 def repo_slug_parts(repository):
@@ -765,17 +799,26 @@ def search_open_requests(api, repository=None):
     return hits, search_complete, warnings
 
 
-def inventory(api, number=None, repository=None):
+def inventory(api, number=None, repository=None, exclusions=None):
     if number is not None:
         repo = normalize_repo(repository or DEFAULT_REPOSITORY)
-        return [fetch_pr(api, repo, number)], True, [], []
-    hits, search_complete, warnings = search_open_requests(api, repository=repository)
+        hits, search_complete, warnings = [(repo, number, None)], True, []
+    else:
+        hits, search_complete, warnings = search_open_requests(api, repository=repository)
     prs, fetch_skips = [], []
     for repo, num, url in hits:
+        key = pr_key(repo, num)
+        if exclusions and key.casefold() in exclusions:
+            fetch_skips.append({'key': key, 'repository': repo, 'number': num,
+                                'url': url or f'https://github.com/{repo}/pull/{num}',
+                                'reason': EXCLUSION_REASON})
+            continue
+        if number is not None:
+            prs.append(fetch_pr(api, repo, num))
+            continue
         try:
             prs.append(fetch_pr(api, repo, num))
         except Exception as exc:
-            key = pr_key(repo, num)
             warnings.append(f'{key}: {exc}')
             fetch_skips.append({
                 'key': key,
@@ -804,41 +847,53 @@ def evidence_field(row, section, key='status'):
     return value if isinstance(value, str) else None
 
 
-def has_finished_review_at_pins(previous_run, repository, number, revision):
-    """True only when previous_run holds a finished review ledger and HTML report for this exact PR and head/base."""
+def finished_review(basis, repository, number, revision, pr):
+    """A ping is reusable only while both the source and its reports still agree."""
+    previous_run = basis.get('previousRun')
     if not previous_run:
         return False
-    run_path = Path(previous_run)
-    report = run_path / REPORT
     try:
-        if not report.is_file() or not report.stat().st_size:
+        run = Path(previous_run)
+        for path in (run / REPORT, run / SUMMARY, run / 'report/inline-report.html'):
+            if not path.is_file() or not path.stat().st_size:
+                return False
+        import ledger
+        account = {'host': 'github.com', 'login': LOGIN}
+        if hasattr(ledger, 'reuse_source'):
+            _, raw = ledger.reuse_source(account, {
+                'repository': repository, 'number': number, 'url': pr['html_url'],
+                'head_sha': revision['head'], 'base_sha': revision['base'],
+                'selection': {**account, 'repository': repository, 'number': number, **revision},
+                'review_basis': basis, 'review_request': {'status': 'requested'},
+                'pr_state': pr['state'], 'draft': pr.get('draft'), 'github_updated_at': pr.get('updated_at'),
+            })
+        else:
+            # Compatible older review-all. Keep its worker workflow and verify both reports locally.
+            prior = ledger.read(run / 'results.json')
+            if prior.get('host', 'github.com') != 'github.com' or prior['login'].casefold() != LOGIN:
+                return False
+            raw, = (row for row in prior['prs'] if row['repository'] == repository and row['number'] == number)
+            source_time = _parse_iso_dt(raw.get('refreshed_at') or prior.get('collected_at'))
+            current_time = _parse_iso_dt(pr.get('updated_at'))
+            if not source_time or not current_time or current_time > source_time:
+                return False
+        rendered_data = ledger.read(run / 'report/results.json')
+        if rendered_data.get('host', 'github.com') != 'github.com' or rendered_data['login'].casefold() != LOGIN:
             return False
-    except OSError:
+        rendered, = (row for row in rendered_data['prs'] if row['repository'] == repository and row['number'] == number)
+        for row in (raw, rendered):
+            if any(row.get(f'{key}_sha') != sha or row.get(f'current_{key}_sha') != sha
+                   for key, sha in revision.items()):
+                return False
+        return (rendered.get('freshness') == 'current' and not raw.get('pending_cleanup')
+                and evidence_field(rendered, 'live', 'cleanup_status') != 'pending'
+                and evidence_field(raw, 'review') == evidence_field(rendered, 'review') in ('clean', 'issues')
+                and evidence_field(raw, 'live') == evidence_field(rendered, 'live', 'display_status')
+                in ('complete', 'not_required')
+                and evidence_field(raw, 'publication') == evidence_field(rendered, 'publication', 'display_status')
+                in ('verified', 'reused', 'not_required', 'not_requested'))
+    except (OSError, ValueError, KeyError, TypeError, AttributeError):
         return False
-    norm_repo = normalize_repo(repository).casefold()
-    for candidate in (run_path / 'results.json', report.with_name('results.json')):
-        try:
-            data = json.loads(candidate.read_text(encoding='utf-8'))
-            prs = data.get('prs') if isinstance(data, dict) else None
-            if not isinstance(prs, list):
-                continue
-        except (OSError, ValueError, TypeError):
-            continue
-        for pr in prs:
-            if not isinstance(pr, dict):
-                continue
-            if str(pr.get('repository') or '').casefold() != norm_repo or pr.get('number') != number:
-                continue
-            if pr.get('head_sha') != revision['head'] or pr.get('base_sha') != revision['base']:
-                continue
-            review_status = evidence_field(pr, 'review')
-            live_status = evidence_field(pr, 'live')
-            pub_status = evidence_field(pr, 'publication')
-            if (review_status in ('clean', 'issues')
-                    and live_status in ('complete', 'not_required')
-                    and pub_status in ('verified', 'reused', 'not_required', 'not_requested')):
-                return True
-    return False
 
 
 def was_pinged_at_pins(state, key, revision):
@@ -927,7 +982,9 @@ def record_skips(root, state, skipped):
 
 def plan_reviews(api, history, prior, state, number=None, repository=None, checkout_map=None, root=None):
     selected, skipped, warnings = [], [], []
-    prs, search_complete, inv_warnings, fetch_skips = inventory(api, number=number, repository=repository)
+    prs, search_complete, inv_warnings, fetch_skips = inventory(
+        api, number=number, repository=repository, exclusions=load_exclusions(root),
+    )
     warnings.extend(inv_warnings)
     skipped.extend(fetch_skips)
     active = {
@@ -977,8 +1034,7 @@ def plan_reviews(api, history, prior, state, number=None, repository=None, check
             basis = history.carry_basis(api, repo, entry, revision['head'], basis, warnings)
         token, _ = _latest_attempt(state, key)
         if kind == 'awaiting_decision':
-            previous_run = basis.get('previousRun')
-            has_finished = has_finished_review_at_pins(previous_run, repo, pr_number, revision)
+            has_finished = finished_review(basis, repo, pr_number, revision, pr)
             pinged = was_pinged_at_pins(state, key, revision)
             if has_finished and pinged:
                 skipped.append({**item, **revision, 'reason': 'awaiting Alexis decision at current pins'})
@@ -1018,15 +1074,17 @@ def plan_reviews(api, history, prior, state, number=None, repository=None, check
             row['run_dir_hint'] = str(suggested_run_dir(root, repo, pr_number, revision['head']))
         selected.append(row)
     selected.sort(key=lambda row: (history.PRIORITY[row['kind']], row['createdAt'] or '', row['repository'].casefold(), row['number']))
-    return {'login': LOGIN, 'searchComplete': search_complete, 'selected': selected, 'skipped': skipped, 'warnings': warnings}
+    return {'host': 'github.com', 'login': LOGIN, 'searchComplete': search_complete, 'selected': selected, 'skipped': skipped, 'warnings': warnings}
 
 
-def recheck(api, repository, number, expected, state):
+def recheck(api, repository, number, expected, state, updated_at=None):
     repo = normalize_repo(repository)
     pr = fetch_pr(api, repo, number)
     reason = eligibility_reason(pr, expected_repo=repo)
     if reason is not None:
         raise ValueError('PR no longer directly requested, open and non-draft')
+    if updated_at and pr.get('updated_at') != updated_at:
+        raise ValueError('request or discussion changed since selection, replan')
     if pins(pr) != expected:
         raise ValueError('head or base moved; replan the current revision')
     github_reviews = fetch_pr_reviews(api, repo, number)
@@ -1037,9 +1095,14 @@ def recheck(api, repository, number, expected, state):
     return round_info
 
 
+def selection_digest(selection):
+    return hashlib.sha256(json.dumps(selection, sort_keys=True).encode()).hexdigest()
+
+
 def claim(root, slots, state, selection, run_dir, thread, round_info):
     repo = normalize_repo(selection['repository'])
     number = int(selection['number'])
+    require_not_excluded(root, repo, number)
     key = pr_key(repo, number)
     run_dir = str(run_dir.resolve())
     attempts = [
@@ -1061,6 +1124,7 @@ def claim(root, slots, state, selection, run_dir, thread, round_info):
         'pins': {k: selection[k] for k in ('head', 'base')},
         'kind': selection.get('kind'),
         'basis_mode': (selection.get('basis') or {}).get('mode'),
+        'selection_digest': selection_digest(selection),
         'prior_changes_requested_rounds': round_info['count'],
         'checkout': selection.get('checkout'),
         'run_dir': run_dir,
@@ -1086,7 +1150,7 @@ def defer(state, command, reason, number=None, token=None, repository=None):
         if job:
             number = job.get('number')
             repo = job.get('repository') or repo
-            if job.get('status') == 'active':
+            if job.get('status') == 'active' and job.get('decision_dispatch') != 'running':
                 job['defer_reason'] = reason
     if number is not None and repo is None:
         repo = DEFAULT_REPOSITORY
@@ -1149,13 +1213,16 @@ def finish(state, token, status, reason, cleanup, ping_alexis=False):
     raw_publication = evidence_field(pr, 'publication')
     rendered_live = evidence_field(rendered, 'live', 'display_status')
     rendered_publication = evidence_field(rendered, 'publication', 'display_status')
+    origin = pr['live'].get('reused_from') if isinstance(pr.get('live'), dict) else None
     if status == 'completed':
         if (not report or verdict not in ('clean', 'issues') or raw_live not in ('complete', 'not_required')
                 or raw_publication not in ('verified', 'reused', 'not_required', 'not_requested')
                 or rendered_live != raw_live or rendered_publication != raw_publication
                 or evidence_field(rendered, 'live', 'cleanup_status') == 'pending'
                 or rendered.get('freshness') != 'current' or evidence_field(rendered, 'review') != verdict
-                or not Path(report).with_name('inline-report.html').is_file()
+                or pr.get('pending_cleanup')
+                or any(not path.is_file() or not path.stat().st_size for path in
+                       (Path(report).with_name('inline-report.html'), Path(report).with_name('summary.md')))
                 or pr.get('current_head_sha') != job['pins']['head']
                 or pr.get('current_base_sha') != job['pins']['base']):
             raise ValueError('completion requires the matching fresh review-all ledger, settled publication and runtime, and HTML')
@@ -1193,6 +1260,11 @@ def finish(state, token, status, reason, cleanup, ping_alexis=False):
         'publication': rendered_publication or raw_publication,
         'ping_alexis': bool(ping_alexis),
     }
+    if status == 'completed' and isinstance(origin, dict) and origin.get('run'):
+        result['reused_from'] = origin['run']
+        carried = pr['live'].get('carried_from') or {}
+        if raw_live == 'complete' and isinstance(carried, dict):
+            result['tested_head'] = carried.get('head_sha')
     job.update(status='finished', finished_at=finished_at, result=result)
     computed = review_result(token, job, result)
     result['ping'] = computed['ping']
@@ -1233,6 +1305,16 @@ def export_digest(root, state, day):
     return path
 
 
+def save_finish(root, state, token, job):
+    day = digest_date(dt.datetime.fromisoformat(job['finished_at']))
+    key = day.isoformat()
+    if key not in state['pending_digest_dates']:
+        state['pending_digest_dates'].append(key)
+    save_state(root, state)
+    path = export_digest(root, state, day)
+    return {'digest': str(path), **review_result(token, job, job['result'])}
+
+
 def finish_command(args, root, slots):
     status, reason = args.status, args.reason
     if status == 'completed' and args.cleanup_verified:
@@ -1248,13 +1330,7 @@ def finish_command(args, root, slots):
     with slots.locked(root):
         state = read_state(root)
         job = finish(state, args.token, status, reason, args.cleanup_verified, ping_alexis=args.ping_alexis)
-        day = digest_date(dt.datetime.fromisoformat(job['finished_at']))
-        key = day.isoformat()
-        if key not in state['pending_digest_dates']:
-            state['pending_digest_dates'].append(key)
-        save_state(root, state)
-        path = export_digest(root, state, day)
-        return {'digest': str(path), **review_result(args.token, job, job['result'])}
+        return save_finish(root, state, args.token, job)
 
 
 def render_inline_summary(root, review_all_path, token=None, run_dir=None):
@@ -1281,13 +1357,95 @@ def render_inline_summary(root, review_all_path, token=None, run_dir=None):
     raise ValueError(f'no review results found under {run_dir}')
 
 
-def claim_selection(path):
-    data = json.loads(path.read_text(encoding='utf-8'))
+def claim_selection(data):
     (selected,) = data['selected']
-    if data['login'] != LOGIN or not data['searchComplete']:
+    if (data.get('host', 'github.com') != 'github.com' or data['login'] != LOGIN
+            or data['searchComplete'] is not True or data.get('authority') == 'interactive'):
         raise ValueError('claim requires a complete, single-PR queue selection')
     normalize_repo(selected['repository'])
     return selected
+
+
+def decision_helper(review_all):
+    if not (review_all / 'scripts/coordinator.py').is_file():
+        return None
+    import coordinator
+    return getattr(coordinator, 'decision', None)
+
+
+def guard_decision(root, slots, token, job, api, updated_at):
+    require_not_excluded(root, job['repository'], job['number'])
+    with slots.locked(root):
+        state = read_state(root)
+    recheck(api, job['repository'], job['number'], job['pins'], state, updated_at)
+    with slots.locked(root):
+        if active_job(read_state(root), token) != job:
+            raise ValueError('reservation changed during decision check')
+        require_not_excluded(root, job['repository'], job['number'])
+        _, error = resolve_checkout(job['repository'], {job['repository'].casefold(): job['checkout']})
+        if error:
+            raise ValueError(error)
+
+
+def decision_command(args, root, slots):
+    """Claimed, static, worker-free dispatch. Only an explicit fallback keeps the slot."""
+    token = args.token
+    with slots.locked(root):
+        state = read_state(root)
+        job = active_job(state, token)
+        if (job['phase'] != 'static' or job.get('kind') != 'awaiting_decision'
+                or job.get('basis_mode') != 'decision' or job.get('decision_dispatch')):
+            raise ValueError('requires an unused static decision reservation')
+        job['decision_dispatch'] = 'running'
+        save_state(root, state)
+    try:
+        data = json.loads(args.selection.read_text(encoding='utf-8'))
+        item = claim_selection(data)
+        if selection_digest(item) != job['selection_digest']:
+            raise ValueError('selection changed since claim')
+        output = Path(job['run_dir'])
+        if output.exists():
+            raise ValueError('decision requires a fresh run directory')
+        api = authenticated_api(load_review(args.review_all, args.respond_queue))
+        guard_decision(root, slots, token, job, api, item['updatedAt'])
+        helper = decision_helper(args.review_all)
+        report = helper(data, output, api) if helper else None
+        guard_decision(root, slots, token, job, api, item['updatedAt'])
+        with slots.locked(root):
+            state = read_state(root)
+            current = active_job(state, token)
+            if current != job:
+                raise ValueError('reservation changed before decision handoff')
+            require_not_excluded(root, current['repository'], current['number'])
+            if report is None:
+                if output.exists():
+                    raise ValueError('partial decision output, replan in a fresh run')
+                current['decision_dispatch'] = 'worker'
+                save_state(root, state)
+                return 10, {'status': 'worker_required', 'token': token, 'run_dir': str(output)}
+            pr, _, _ = run_result(job)
+            publication = pr.get('publication') or {}
+            origin = pr.get('live', {}).get('reused_from') or {}
+            if (origin.get('run') != item['basis']['previousRun']
+                    or any(origin.get(f'{key}_sha') != sha for key, sha in job['pins'].items())
+                    or publication.get('status') == 'verified' or publication.get('new_reviews')
+                    or evidence_field(pr, 'review_request') != 'requested'):
+                raise ValueError('missing or conflicting decision provenance')
+            escalation = publication.get('status') == 'not_requested'
+            finish(state, token, 'completed', publication.get('reason'), True, ping_alexis=escalation)
+            current['decision_dispatch'] = 'completed'
+            return 0, save_finish(root, state, token, current)
+    except Exception as exc:
+        # This path owns no child or runtime. Release only this attempt, even on partial writes.
+        with slots.locked(root):
+            state = read_state(root)
+            if state['jobs'].get(token) != job:
+                raise
+            if isinstance(exc, ReviewLoopDetected):
+                add_plan_skips(state, [exc.row])
+            current = finish(state, token, 'blocked', str(exc) or type(exc).__name__, True)
+            current['decision_dispatch'] = 'blocked'
+            return 2, save_finish(root, state, token, current)
 
 
 def main(argv=None):
@@ -1307,6 +1465,9 @@ def main(argv=None):
     start.add_argument('--run-dir', type=Path, required=True)
     start.add_argument('--thread', required=True)
     start.add_argument('--host-ready', action='store_true')
+    decision = commands.add_parser('decision', help='Try a claimed decision before dispatching a worker')
+    decision.add_argument('--token', required=True)
+    decision.add_argument('--selection', type=Path, required=True)
     commands.add_parser('park').add_argument('--token', required=True)
     guard_cmd = commands.add_parser('guard')
     guard_cmd.add_argument('--token', required=True)
@@ -1343,6 +1504,10 @@ def main(argv=None):
     token = getattr(args, 'token', None)
     try:
         slots = load_slots(args.respond_queue)
+        if args.command == 'decision':
+            code, result = decision_command(args, root, slots)
+            print(json.dumps(result))
+            return code
         if args.command == 'finish':
             print(json.dumps(finish_command(args, root, slots)))
             return 0
@@ -1373,6 +1538,8 @@ def main(argv=None):
                     return 0
                 if args.command == 'park':
                     job = active_job(state, token)
+                    if job.get('decision_dispatch') == 'running':
+                        raise ValueError('decision dispatch cannot acquire runtime')
                     if job['phase'] != 'static':
                         raise ValueError('only a static reservation can wait for runtime')
                     job['phase'] = 'waiting_live'
@@ -1411,9 +1578,10 @@ def main(argv=None):
         if args.command in ('claim', 'claim-live') and not args.host_ready:
             raise ValueError('Mac busy, offline or availability unknown')
         if args.command == 'claim':
-            selection = claim_selection(args.selection)
+            selection = claim_selection(json.loads(args.selection.read_text(encoding='utf-8')))
             number = selection['number']
             repository = selection['repository']
+            require_not_excluded(root, repository, number)
             with slots.locked(root):
                 pre_state = read_state(root)
             round_info = recheck(
@@ -1433,6 +1601,7 @@ def main(argv=None):
         with slots.locked(root):
             pre_state = read_state(root)
             reservation = active_job(pre_state, token)
+            require_not_excluded(root, reservation['repository'], reservation['number'])
         recheck(
             api, reservation['repository'], reservation['number'], reservation['pins'],
             state=pre_state,
@@ -1442,6 +1611,7 @@ def main(argv=None):
             job = active_job(state, token)
             if job != reservation:
                 raise ValueError('reservation changed during GitHub check; retry')
+            require_not_excluded(root, job['repository'], job['number'])
             if args.command == 'claim-live':
                 if job['phase'] != 'waiting_live':
                     raise ValueError('park the static reservation before claiming runtime')
@@ -1463,7 +1633,7 @@ def main(argv=None):
         return 0
     except Exception as exc:  # CLI boundary, including dependency and GitHub failures.
         escalation = exc.row if isinstance(exc, ReviewLoopDetected) else None
-        if slots is not None:
+        if slots is not None and args.command != 'decision':
             try:
                 with slots.locked(root):
                     state = read_state(root)

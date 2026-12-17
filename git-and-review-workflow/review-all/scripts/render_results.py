@@ -167,6 +167,44 @@ def cleanup_status(live):
     return "pending"
 
 
+def validate_reuse(source_path, pr):
+    """Reject unverifiable completion. Resolve paths on the in-memory copy only."""
+    live = pr["live"]
+    publication = pr["publication"]
+    review = pr["review"]
+    require(not pr.get("pending_cleanup") and not pr.get("resume_error"), "Unresolved cleanup or refresh")
+    if review["status"] == "clean":
+        require(not review.get("findings") and publication["status"] == "not_required", "Conflicting clean verdict")
+    else:
+        require(review["status"] == "issues" and review.get("findings"), "Missing findings")
+        require(publication["status"] in ("verified", "reused") or
+                (publication["status"] == "not_requested" and meaningful(publication.get("reason"))),
+                "Unsettled publication")
+    if live["status"] == "complete" or live.get("runtime_commit") or "cleanup" in live:
+        require(cleanup_status(live) != "pending", "Missing cleanup receipt")
+    if live["status"] == "complete":
+        require(pr["scenarios"] and not live_evidence_gaps(pr), "Missing acceptance evidence")
+        for case in pr["scenarios"]:
+            require(case["status"] in ("pass", "fail") and
+                    all(meaningful(case[k]) for k in ("steps", "actual", "expected")), "Incomplete scenario")
+    else:
+        require(live["status"] == "not_required" and meaningful(live.get("reason")), "Missing exemption reason")
+
+    def artifact(value):
+        path = (source_path.parent / Path(value).expanduser()).resolve()
+        require(path.is_file() and path.stat().st_size, "Missing prior evidence file")
+        return str(path)
+
+    for case in pr["scenarios"]:
+        case["screenshots"] = [artifact(p) for p in case.get("screenshots", [])]
+        for export in case.get("exports", []):
+            require(meaningful(export.get("verification")), "Unverified export")
+            export["path"] = artifact(export["path"])
+        for field in ("script", "result"):
+            if isinstance(case.get(field), str) and case[field]:
+                case[field] = artifact(case[field])
+
+
 def next_actions(pr):
     """Keep simultaneous blockers visible instead of reducing a PR to one verdict."""
     actions = []
@@ -220,7 +258,7 @@ def prepare(data, source_dir, output_dir):
     """Copy evidence before constructing reports; retain recorded status separately."""
     validate(data)
     data = copy.deepcopy(data)
-    warnings = []
+    warnings = list(data.get("collection", {}).get("warnings", []))
     copied = {}
 
     def retain(path, kind, label):
@@ -305,6 +343,7 @@ def prepare(data, source_dir, output_dir):
                 if saved:
                     screenshots.append(saved)
                 else:
+                    live["evidence_gaps"].append(f"{case_label}: missing screenshot")
                     scenario["evidence_gaps"].append(f"Screenshot unavailable: {path}")
             scenario["screenshots"] = screenshots
             if not screenshots and scenario["status"] in ("pass", "fail", "observed", "partial", "spec_gap"):
@@ -315,11 +354,13 @@ def prepare(data, source_dir, output_dir):
                 saved = retain(original, "export", case_label)
                 export["path"] = saved or original
                 if not saved:
+                    live["evidence_gaps"].append(f"{case_label}: missing export")
                     export["missing"] = True
                     scenario["evidence_gaps"].append(f"Export unavailable: {export['file_name']}")
                 else:
                     export.pop("missing", None)
                 if not meaningful(export.get("verification")):
+                    live["evidence_gaps"].append(f"{case_label}: unverified export")
                     scenario["evidence_gaps"].append(f"Export contents not verified: {export['file_name']}")
             scenario["evidence_gaps"] = list({json.dumps(gap, sort_keys=True): gap for gap in scenario["evidence_gaps"]}.values())
         if live["status"] == "complete":
@@ -447,6 +488,8 @@ def render_markdown(data, output_dir):
         )
     if not data.get("prs"):
         lines.append("| No PRs selected | — | 0 | — | — | — |")
+    for warning in data.get("collection", {}).get("warnings", []):
+        lines.extend(["", f"**Collection warning** {md_cell(warning)}"])
 
     for pr in data.get("prs", []):
         key = f"{pr['repository']}#{pr['number']}"
@@ -464,6 +507,8 @@ def render_markdown(data, output_dir):
             f"- **Verdict:** `{review.get('status', 'pending')}` · **Freshness:** `{pr.get('freshness', 'unknown')}`"
             f" · **Pins:** head `{head[:12]}` / base `{base[:12]}`",
         ])
+        if live.get("reused_from"):
+            lines.append("- Prior review evidence reused. No new acceptance run.")
         prior_rounds = (pr.get("review_history") or {}).get("prior_changes_requested_count")
         if isinstance(prior_rounds, int) and prior_rounds > 0:
             lines.append(f"- **Prior rounds:** {prior_rounds} prior `CHANGES_REQUESTED` review(s)")

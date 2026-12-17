@@ -350,17 +350,23 @@ class CarryTests(unittest.TestCase):
         self.root = Path(self.temp.name)
         earlier = ledger()
         pr = earlier["prs"][0]
+        pr.update(repository="EnerZam/JouleMV", url="https://github.com/EnerZam/JouleMV/pull/7")
         pr["review"] = {"status": "issues", "findings": [{"title": "Stale row"}], "standards": [], "spec": [], "limits": []}
-        pr["publication"] = {"status": "reused", "reused_threads": ["https://github.com/Example/Application/pull/7#discussion_r1"]}
-        pr["scenarios"] = [scenario("STALE", "fail"), scenario("LABELS", "partial")]
+        pr["publication"] = {"status": "reused", "reused_threads": ["https://github.com/EnerZam/JouleMV/pull/7#discussion_r1"]}
+        pr["scenarios"] = [scenario("STALE", "fail"), scenario("LABELS", "pass")]
         pr["coverage_gaps"] = ["Spanish fixtures seeded in owned clone"]
         (self.root / "earlier").mkdir()
         save(self.root / "earlier" / "results.json", earlier)
         current = ledger()
         item = current["prs"][0]
+        item.update(repository=pr["repository"], url=pr["url"], pr_state="open", draft=False,
+                    review_request={"status": "requested"}, github_updated_at=current["collected_at"],
+                    selection={"host": "github.com", "login": "reviewer", "repository": pr["repository"],
+                               "number": 7, "base": "a"*40, "head": "c"*40},
+                    comparison={"fromHead": "b"*40, "head": "c"*40, "paths": ["README.md"]})
         item.update(head_sha="c" * 40, review_basis={"mode": "carry", "fromHead": "b" * 40, "fromBase": "a" * 40,
                                                     "previousRun": str(self.root / "earlier"),
-                                                    "changedFiles": ["docs/feature-map/index.json"]})
+                                                    "changedFiles": ["README.md"]})
         for key in ("current_base_sha", "current_head_sha"):
             item.pop(key)
         item["review"] = {"status": "pending", "findings": [], "standards": [], "spec": [], "limits": []}
@@ -370,13 +376,13 @@ class CarryTests(unittest.TestCase):
 
     def test_carry_copies_review_scenarios_and_live_and_reopens_publication(self):
         result = carry(self.path)
-        self.assertEqual(result["carried"], [{"pr": "Example/Application#7", "review": "issues", "publication": "pending",
+        self.assertEqual(result["carried"], [{"pr": "EnerZam/JouleMV#7", "review": "issues", "publication": "pending",
                                               "live": "complete", "scenarios": 2}])
         pr = json.loads(self.path.read_text())["prs"][0]
         self.assertEqual(pr["head_sha"], "c" * 40)
-        self.assertEqual([s["status"] for s in pr["scenarios"]], ["fail", "partial"])
+        self.assertEqual([s["status"] for s in pr["scenarios"]], ["fail", "pass"])
         self.assertEqual(pr["scenarios"][0]["carried_from"]["head_sha"], "b" * 40)
-        self.assertEqual(pr["live"]["carried_from"]["changed_files"], ["docs/feature-map/index.json"])
+        self.assertEqual(pr["live"]["carried_from"]["changed_files"], ["README.md"])
         self.assertEqual(pr["publication"]["carried_from"]["status"], "reused")
         self.assertIn("Spanish fixtures seeded in owned clone", pr["coverage_gaps"])
         self.assertTrue(pr["review"]["limits"][-1].startswith("Carried from"))
@@ -394,7 +400,7 @@ class CarryTests(unittest.TestCase):
     def test_decision_mode_reuses_exact_revision_and_preserves_failed_acceptance(self):
         data = json.loads(self.path.read_text())
         item = data["prs"][0]
-        item["head_sha"] = "b" * 40
+        item["selection"]["head"] = item["head_sha"] = "b" * 40
         item["review_basis"]["mode"] = "decision"
         save(self.path, data)
         result = carry(self.path)
@@ -410,7 +416,7 @@ class CarryTests(unittest.TestCase):
             with self.subTest(field=field):
                 data = json.loads(self.path.read_text())
                 item = data["prs"][0]
-                item["head_sha"] = "b" * 40
+                item["selection"]["head"] = item["head_sha"] = "b" * 40
                 item["review_basis"]["mode"] = "decision"
                 earlier_path = self.root / "earlier/results.json"
                 original = earlier_path.read_bytes()

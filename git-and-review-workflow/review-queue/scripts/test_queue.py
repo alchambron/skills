@@ -1,4 +1,5 @@
 from contextlib import redirect_stdout
+from threading import Barrier, Thread
 import copy
 import importlib.util
 from io import StringIO
@@ -77,6 +78,8 @@ def finding(number, review, comment, body='Fix formatter', path='src/format.ts',
 
 
 class GitHub:
+    host = 'github.com'
+
     def __init__(self, prs):
         self.prs = {(pr['base']['repo']['full_name'], pr['number']): pr for pr in prs}
         self.reviews = {}
@@ -188,6 +191,37 @@ class QueueTests(unittest.TestCase):
         output = self.cli('claim', '--selection', str(self.selection), '--run-dir', str(self.run),
                           '--thread', 'thread-link', '--host-ready', expected=expected)
         return json.loads(output)
+
+    def test_local_exclusion_skips_event_and_sweep_before_fetching_pr(self):
+        self.api.add(pull(12, repo=FRONT))
+        queue.save_json(self.state / 'skip-prs.json', {'skip_prs': [f'{JOULE.lower()}#12']})
+        event = self.plan('--number', '12')
+        self.assertEqual([], event['selected'])
+        self.assertEqual(queue.EXCLUSION_REASON, event['skipped'][0]['reason'])
+        sweep = self.plan()
+        self.assertEqual([f'{FRONT}#12'], [row['key'] for row in sweep['selected']])
+        self.assertEqual([f'{JOULE}#12'], [row['key'] for row in sweep['skipped']])
+        self.assertNotIn((f'repos/{JOULE}/pulls/12', None), self.api.requests)
+
+    def test_local_exclusion_invalidates_stale_selection_and_active_job(self):
+        self.plan('--number', '12')
+        config = self.state / 'skip-prs.json'
+        queue.save_json(config, {'skip_prs': [f'{JOULE}#12']})
+        self.assertEqual(queue.EXCLUSION_REASON, self.claim(expected=2)['reason'])
+        queue.save_json(config, {'skip_prs': []})
+        token = self.claim()['token']
+        queue.save_json(config, {'skip_prs': [f'{JOULE}#12']})
+        self.assertEqual(queue.EXCLUSION_REASON, json.loads(
+            self.cli('guard', '--token', token, expected=2))['reason'])
+        self.cli('park', '--token', token)
+        self.assertEqual(queue.EXCLUSION_REASON, json.loads(
+            self.cli('claim-live', '--token', token, '--host-ready', expected=2))['reason'])
+
+    def test_malformed_local_exclusions_stop_planning(self):
+        queue.save_json(self.state / 'skip-prs.json', {'skip_prs': ['12']})
+        self.cli('plan', '--number', '12', '--output', str(self.selection), expected=2)
+        self.assertFalse(self.selection.exists())
+        self.assertNotIn((f'repos/{JOULE}/pulls/12', None), self.api.requests)
 
     def ledger(self, number, live, repo=JOULE, review=None, publication=None, review_basis=None, scenarios=None):
         pr = {
@@ -430,6 +464,170 @@ class QueueTests(unittest.TestCase):
         self.assertNotIn('1844', migrated_once['prs'])
         self.assertEqual('legacy bare key', migrated_once['prs'][f'{JOULE}#1844']['note'])
         self.assertEqual(f'{JOULE}#1721', migrated_once['skips'][0]['pr_key'])
+
+    def test_air_requires_policy_before_plan_claim_and_guards(self):
+        with patch.object(queue, 'AIR_STATE', self.state):
+            config = self.state / 'skip-prs.json'
+            self.cli('plan', '--output', str(self.selection), expected=2)
+            self.assertFalse(self.selection.exists())
+            queue.save_json(config, {'skip_prs': []})
+            self.plan()
+            config.unlink()
+            self.assertIn('missing required', self.claim(expected=2)['reason'])
+            queue.save_json(config, {'skip_prs': []})
+            token = self.claim()['token']
+            config.unlink()
+            self.cli('guard', '--token', token, expected=2)
+            self.cli('park', '--token', token)
+            self.cli('claim-live', '--token', token, '--host-ready', expected=2)
+            self.cli('finish', '--token', token, '--status', 'blocked', '--reason', 'policy missing',
+                     '--cleanup-verified')
+
+    def claim_decision(self, escalation=False):
+        self.prior = self.root / 'prior'
+        prior = self.ledger(12, {'status': 'not_required', 'reason': 'Documentation only'})
+        prior['host'] = self.api.host
+        row = prior['prs'][0]
+        row.update(pr_state='open', draft=False, review_request={'status': 'requested'},
+                   github_updated_at=self.api.prs[(JOULE, 12)]['updated_at'])
+        if escalation:
+            row['review'].update(status='issues', findings=[{
+                'severity': 'P2', 'title': 'Numeric export', 'body': 'Still string',
+                'path': 'DataTable.tsx', 'line': 8, 'side': 'RIGHT', 'origin': 'static',
+            }])
+            row['publication'] = {'status': 'not_requested', 'reason': 'Choose the export format'}
+        prior['prs'].append(dict(row, repository=FRONT, url=f'https://github.com/{FRONT}/pull/12'))
+        self.render(prior, run_dir=self.prior)
+        history.record(self.prior / 'results.json')
+        self.assertEqual('decision', self.plan()['selected'][0]['basis']['mode'])
+        token = self.claim()['token']
+        self.decision_args = ['decision', '--selection', str(self.selection), '--token', token]
+        return token
+
+    def test_decision_single_pr_report_and_repeated_finish(self):
+        token = self.claim_decision()
+        before = (self.prior / 'results.json').read_bytes()
+        result = json.loads(self.cli(*self.decision_args))
+        self.assertEqual('completed', result['outcome'])
+        self.assertEqual(str(self.prior), result['reused_from'])
+        self.assertEqual(before, (self.prior / 'results.json').read_bytes())
+        self.assertEqual([JOULE], [r['repository'] for r in json.loads((self.run / 'results.json').read_text())['prs']])
+        self.assertEqual('static', queue.read_state(self.state)['jobs'][token]['phase'])
+        self.cli('finish', '--token', token, '--status', 'completed', '--cleanup-verified')
+        self.cli('digest')
+        self.assertEqual(1, len(json.loads(Path(result['digest']).read_text())['reviews']))
+        self.assertEqual('awaiting Alexis decision at current pins', self.plan()['skipped'][0]['reason'])
+        (self.run / queue.SUMMARY).unlink()
+        self.assertEqual('new', self.plan()['selected'][0]['kind'])
+
+    def test_decision_retains_escalation(self):
+        self.claim_decision(escalation=True)
+        result = json.loads(self.cli(*self.decision_args))
+        self.assertIn('prior findings reused', result['ping'])
+        self.assertTrue(result['ping_alexis'])
+        self.assertEqual('Choose the export format', result['reason'])
+
+    def test_decision_older_install_and_missing_evidence_handoff(self):
+        for legacy in (True, False):
+            with self.subTest(legacy=legacy):
+                self.run = self.root / f'run-{legacy}'
+                token = self.claim_decision()
+                (self.prior / 'results.json').unlink()
+                flags = ['--review-all', str(self.root / 'old')] if legacy else []
+                result = json.loads(self.cli(*flags, *self.decision_args, expected=10))
+                self.assertEqual('worker_required', result['status'])
+                self.assertFalse(self.run.exists())
+                self.cli('guard', '--token', token)
+                self.cli('finish', '--token', token, '--status', 'blocked', '--reason', 'test end',
+                         '--cleanup-verified')
+
+    def test_decision_partial_write_and_lost_request_release_slot(self):
+        for drift in (False, True):
+            with self.subTest(drift=drift):
+                self.run = self.root / f'run-{drift}'
+                token = self.claim_decision()
+
+                def partial(data, output, api):
+                    output.mkdir()
+                    if drift:
+                        api.prs[(JOULE, 12)]['requested_reviewers'] = []
+                    return None
+
+                with patch.object(queue, 'decision_helper', return_value=partial):
+                    result = json.loads(self.cli(*self.decision_args, expected=2))
+                self.assertIn('no longer directly requested' if drift else 'partial decision', result['reason'])
+                self.assertEqual('blocked', result['outcome'])
+                self.assertEqual('finished', queue.read_state(self.state)['jobs'][token]['status'])
+
+    def test_decision_eligibility_rechecked_before_coordinator(self):
+        for changed in ('discussion', 'checkout', 'policy'):
+            with self.subTest(changed=changed):
+                self.run = self.root / f'run-{changed}'
+                token = self.claim_decision()
+                checkout = Path(self.checkouts[JOULE]) / '.git'
+                if changed == 'discussion':
+                    self.api.prs[(JOULE, 12)]['updated_at'] = '2026-12-10T13:00:00Z'
+                elif changed == 'checkout':
+                    checkout.rmdir()
+                else:
+                    queue.save_json(self.state / 'skip-prs.json', {'skip_prs': [f'{JOULE}#12']})
+                with patch.object(queue, 'decision_helper') as helper:
+                    result = json.loads(self.cli(*self.decision_args, expected=2))
+                    helper.assert_not_called()
+                self.assertEqual('blocked', result['outcome'])
+                self.assertEqual('finished', queue.read_state(self.state)['jobs'][token]['status'])
+                checkout.mkdir(exist_ok=True)
+
+    def test_decision_digest_export_retry_keeps_one_history_result(self):
+        token = self.claim_decision()
+        with patch.object(queue, 'export', side_effect=OSError('disk full')):
+            self.cli(*self.decision_args, expected=2)
+        job = queue.read_state(self.state)['jobs'][token]
+        self.assertEqual('completed', job['result']['status'])
+        self.cli('digest', '--retry-pending')
+        self.cli(*self.decision_args, expected=2)
+        day = queue.digest_date(queue.now()).isoformat()
+        row, = json.loads((self.state / f'digest/{day}.json').read_text())['reviews']
+        self.assertEqual(token, row['token'])
+        self.assertEqual([], self.plan()['selected'])
+
+    def test_simultaneous_claims_serialize_before_decision(self):
+        item = self.plan()['selected'][0]
+        slots = queue.load_slots(queue.ROOT.parent / 'respond-queue')
+        barrier = Barrier(2)
+
+        def contender(index):
+            barrier.wait(timeout=5)
+            with slots.locked(self.state):
+                state = queue.read_state(self.state)
+                try:
+                    token = queue.claim(self.state, slots, state, item, self.root / str(index),
+                                        f'thread-{index}', item['review_rounds'])
+                except ValueError as exc:
+                    self.assertIn('newer attempt', str(exc))
+                    return None
+                queue.save_state(self.state, state)
+                return token
+
+        outcomes = []
+        workers = [Thread(target=lambda i=i: outcomes.append(contender(i))) for i in (1, 2)]
+        for worker in workers:
+            worker.start()
+        for worker in workers:
+            worker.join(timeout=10)
+        self.assertEqual(2, len(outcomes))
+        self.assertEqual(1, outcomes.count(None))
+        self.assertEqual(1, len(queue.read_state(self.state)['jobs']))
+
+    def test_decision_rejects_changed_selection_and_duplicate_claim(self):
+        token = self.claim_decision()
+        self.claim(expected=2)
+        data = json.loads(self.selection.read_text())
+        data['selected'][0]['head'] = 'c' * 40
+        queue.save_json(self.selection, data)
+        result = json.loads(self.cli(*self.decision_args, expected=2))
+        self.assertIn('selection changed', result['reason'])
+        self.assertEqual('finished', queue.read_state(self.state)['jobs'][token]['status'])
 
     def test_1892_bug_no_review_at_head_or_unpinged_review_is_selected_not_silently_skipped(self):
         # Case A: review-all history claims complete at head, but no finished review ledger exists at that head.

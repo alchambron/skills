@@ -2,7 +2,7 @@
   "schema_version": 1,
   "skills": {
     "review-all": {
-      "version": "1.5.1",
+      "version": "1.6.0",
       "path": "git-and-review-workflow/review-all"
     },
     "code-review": {
@@ -30,7 +30,7 @@
       "path": "testing-and-quality/browser-testing"
     },
     "review-queue": {
-      "version": "1.8.0",
+      "version": "1.9.0",
       "path": "git-and-review-workflow/review-queue"
     },
     "respond": {

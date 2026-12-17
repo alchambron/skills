@@ -20,7 +20,7 @@ from pathlib import Path
 import secrets
 import sys
 
-from collect_reviews import CollectionError, GitHub, candidate_identity, repository_parts, search_requests
+from collect_reviews import SHA, CollectionError, GitHub, candidate_identity, repository_parts, search_requests
 from check_dependencies import require_dependencies
 
 NOTHING_NEW = 10
@@ -28,9 +28,8 @@ DONE_REVIEW = {"clean", "issues"}
 DONE_PUBLICATION = {"verified", "reused", "not_required", "not_requested"}
 DONE_LIVE = {"complete", "not_required"}
 PRIORITY = {"moved": 0, "rerequested": 0, "retry": 1, "awaiting_decision": 2, "new": 3}
-# A moved head whose new commits touch only these paths runs the code already reviewed and tested.
-DOC_SUFFIXES = (".md", ".mdx", ".rst", ".adoc")
-RUNTIME_DIRS = {"src", "public", "static", "assets", "resources", "templates"}
+# Only allow project paths known to be outside the runtime and build inputs.
+SAFE_DOCUMENTATION = {"enerzam/joulemv": {"README.md"}}
 COMPARE_FILE_LIMIT = 300
 
 
@@ -83,7 +82,7 @@ def classify(entry, head, force):
         return "moved", {"mode": "incremental", "fromHead": entry["reviewedHead"],
                          "fromBase": entry.get("reviewedBase"), "previousOutcome": entry.get("outcome"),
                          "previousRun": entry.get("runDir")}
-    if entry.get("complete") and entry.get("outcome") == "issues" and entry.get("publication") == "verified":
+    if entry.get("outcome") == "issues" and (entry.get("publication") == "verified" or entry.get("previouslyVerified")):
         # Our submitted Request changes cleared the request; a current request means the author asked again.
         return "rerequested", {"mode": "discussion", "previousOutcome": "issues", "previousRun": entry.get("runDir")}
     if entry.get("complete"):
@@ -93,28 +92,34 @@ def classify(entry, head, force):
     return "retry", {"mode": "retry", "previousOutcome": entry.get("outcome"), "previousRun": entry.get("runDir")}
 
 
-def documentation_only(paths):
-    """True when every path is documentation that no build or runtime reads."""
-    def documentation(path):
-        parts = path.split("/")
-        if parts[0] == "docs":
-            return True
-        return path.lower().endswith(DOC_SUFFIXES) and not RUNTIME_DIRS.intersection(parts[:-1])
-    return bool(paths) and all(documentation(path) for path in paths)
+def documentation_only(paths, name):
+    allowed = SAFE_DOCUMENTATION.get(name.casefold(), set())
+    return bool(paths) and all(isinstance(path, str) and path in allowed for path in paths)
 
 
 def changed_paths(api, name, from_head, head):
-    """Files changed from from_head to head, or None when head does not simply extend from_head."""
+    """Fail closed on truncation, missing endpoints, rebases and ambiguous renames."""
+    if not all(isinstance(pin, str) and SHA.fullmatch(pin) for pin in (from_head, head)) or from_head == head:
+        return None
     value = api.get(f"repos/{name}/compare/{from_head}...{head}")
     if not isinstance(value, dict) or value.get("status") != "ahead":
         return None
-    files = value.get("files")
-    if not isinstance(files, list) or len(files) >= COMPARE_FILE_LIMIT:
+    files, commits = value.get("files"), value.get("commits")
+    if (not isinstance(files, list) or not 0 < len(files) < COMPARE_FILE_LIMIT
+            or not isinstance(commits, list) or not commits or value.get("behind_by") != 0
+            or value.get("ahead_by") != len(commits) or value.get("total_commits") != len(commits)
+            or any(not isinstance(value.get(key), dict) or value[key].get("sha") != from_head
+                   for key in ("base_commit", "merge_base_commit"))
+            or not isinstance(commits[-1], dict) or commits[-1].get("sha") != head):
         return None
     paths = []
     for item in files:
+        if (not isinstance(item, dict) or item.get("status") not in ("modified", "renamed", "removed", "added")
+                or not item.get("filename") or (item["status"] == "renamed" and not item.get("previous_filename"))
+                or not item.get("patch")):
+            return None
         paths.append(item["filename"])
-        if item.get("previous_filename"):
+        if "previous_filename" in item:
             paths.append(item["previous_filename"])
     return paths
 
@@ -128,9 +133,14 @@ def carry_basis(api, name, entry, head, basis, warnings):
     except (CollectionError, KeyError, TypeError, ValueError) as exc:
         warnings.append(f"{name}: compare {basis['fromHead'][:12]}...{head[:12]} unavailable ({exc}); reviewing incrementally")
         return basis
-    if paths is None or not documentation_only(paths):
+    if paths is None or not documentation_only(paths, name):
         return basis
     return {**basis, "mode": "carry", "changedFiles": paths}
+
+
+def unfinished(entry):
+    return (entry and not entry.get("closed") and not entry.get("complete")
+            and entry.get("reviewedHead"))
 
 
 def select(api, state, repositories, force, scratch):
@@ -146,6 +156,7 @@ def select(api, state, repositories, force, scratch):
             pr = api.get(f"repos/{owner}/{repository}/pulls/{number}")
             head, base = pr["head"]["sha"], pr["base"]["sha"]
         except (CollectionError, KeyError, TypeError) as exc:
+            complete = False
             warnings.append(f"{hit.get('html_url')}: {exc}")
             continue
         name = f"{owner}/{repository}"
@@ -153,13 +164,18 @@ def select(api, state, repositories, force, scratch):
                 "repository": name, "number": number, "head": head, "base": base,
                 "title": pr.get("title"), "updatedAt": pr.get("updated_at"), "createdAt": pr.get("created_at")}
         requested = {user.get("login", "").casefold() for user in pr.get("requested_reviewers") or []}
+        entry = state["prs"].get(item["key"])
+        if entry and (entry.get("host", api.host) != api.host or entry.get("login", login) != login):
+            entry = None
+        if not force and unfinished(entry) and login.casefold() not in requested:
+            # Search indexing can lag a request clearing. Handle it in the history pass.
+            continue
         if pr.get("state") != "open" or login.casefold() not in requested:
-            skipped.append({**item, "reason": "request_no_longer_current"})
+            skipped.append({**item, "reason": "closed" if pr.get("state") == "closed" else "request_no_longer_current"})
             continue
         if pr.get("draft"):
             skipped.append({**item, "reason": "draft"})
             continue
-        entry = state["prs"].get(item["key"])
         kind, basis = classify(entry, head, force)
         if not force and entry and entry.get("reviewedHead") and entry.get("reviewedBase") != base:
             kind, basis = "moved", {"mode": "full", "previousRun": entry.get("runDir"),
@@ -176,29 +192,41 @@ def select(api, state, repositories, force, scratch):
         name, _, number = key.rpartition("#")
         if repositories and name.casefold() not in {repository.casefold() for repository in repositories}:
             continue
-        if (force or key in seen or entry.get("closed") or entry.get("complete") or not entry.get("reviewedHead")
-                or entry.get("liveStatus") in DONE_LIVE):
+        if entry.get("host", api.host) != api.host or entry.get("login", login) != login:
+            continue
+        if force or key in seen or not unfinished(entry):
             continue
         try:
             repository_parts(name)
             pr = api.get(f"repos/{name}/pulls/{int(number)}")
-            head = pr["head"]["sha"]
+            head, base = pr["head"]["sha"], pr["base"]["sha"]
         except (CollectionError, KeyError, TypeError, ValueError) as exc:
-            warnings.append(f"{key}: {exc}")
+            complete = False
+            warnings.append(f"{key}: unfinished acceptance unavailable: {exc}")
             continue
-        if pr.get("state") != "open" or pr.get("draft") or head != entry["reviewedHead"]:
+        if pr.get("state") != "open" or pr.get("draft"):
+            skipped.append({"key": key, "reason": "draft" if pr.get("draft") else "closed"})
             continue
-        kind, basis = "retry", {"mode": "retry", "stage": "live", "previousOutcome": entry.get("outcome"),
-                                "previousRun": entry.get("runDir")}
-        if entry.get("reviewedBase") != pr["base"]["sha"]:
-            kind, basis = "moved", {"mode": "full", "previousRun": entry.get("runDir"),
-                                    "reason": "base_changed_or_unrecorded"}
+        requested = any(user.get("login", "").casefold() == login.casefold()
+                        for user in pr.get("requested_reviewers") or [])
+        if entry.get("reviewedBase") != base or entry["reviewedHead"] != head:
+            if not requested:
+                warnings.append(f"{key}: unfinished acceptance revision changed; a new direct request is required")
+            kind, basis = "moved", {"mode": "full", "reason": "unfinished_revision_changed"}
+        elif requested:
+            kind, basis = classify(entry, head, False)
+        else:
+            if entry.get("liveStatus") in DONE_LIVE:
+                warnings.append(f"{key}: prior completion unverified; reconcile evidence and cleanup before retrying")
+            kind, basis = "retry", {"mode": "retry", "stage": "live", "historyBacked": True,
+                                    "fromHead": head, "fromBase": base,
+                                    "previousOutcome": entry.get("outcome"), "previousRun": entry.get("runDir")}
         candidates.append({"key": key, "url": pr.get("html_url") or entry.get("url"), "repository": name,
                            "number": int(number), "head": head, "base": pr["base"]["sha"], "title": pr.get("title"),
                            "updatedAt": pr.get("updated_at"), "createdAt": pr.get("created_at"), "kind": kind,
                            "basis": basis})
-    candidates.sort(key=lambda c: (PRIORITY[c["kind"]], c.get("updatedAt") if c["kind"] != "new" else c.get("createdAt") or ""))
-    return {"login": login, "searchComplete": complete, "warnings": warnings,
+    candidates.sort(key=lambda c: (PRIORITY[c["kind"]], (c.get("updatedAt") if c["kind"] != "new" else c.get("createdAt")) or ""))
+    return {"host": api.host, "login": login, "authority": "interactive", "searchComplete": complete, "warnings": warnings,
             "selected": candidates, "skipped": skipped}
 
 
@@ -213,7 +241,7 @@ def summarize(pr):
     return review, publication, live, fresh, published
 
 
-def record(results_path):
+def record(results_path, *, incomplete=()):
     results_path = Path(results_path).resolve()
     data = json.loads(results_path.read_text(encoding="utf-8"))
     changes = []
@@ -226,19 +254,22 @@ def record(results_path):
             entry = state["prs"].setdefault(key, {"url": pr.get("url")})
             review, publication, live, fresh, published = summarize(pr)
             entry["lastRunAt"] = stamp()
-            entry["runDir"] = str(results_path.parent)
+            entry["lastAttemptDir"] = str(results_path.parent)
             if pr.get("pr_state") and pr["pr_state"] != "open":
                 entry["closed"] = True
-            if published and fresh:
+            if published and fresh and not pr.get("resume_error") and not pr.get("reselection_required"):
+                # An acceptance-only follow-up reuses the submission that cleared the request.
+                entry["previouslyVerified"] = bool(pr.get("acceptance_only") and
+                                                   (entry.get("publication") == "verified" or entry.get("previouslyVerified")))
+                entry.update({"host": data.get("host", "github.com"), "login": data["login"],
+                              "closed": pr.get("pr_state", "open") != "open", "runDir": str(results_path.parent)})
                 entry.update({"reviewedHead": pr["head_sha"], "reviewedBase": pr["base_sha"],
                               "outcome": review, "publication": publication, "recordedAt": stamp(),
-                              "liveStatus": live, "complete": live in DONE_LIVE})
+                              "liveStatus": live, "complete": live in DONE_LIVE and key not in incomplete
+                              and not pr.get("pending_cleanup")})
             else:
+                # Keep the source run, outcome and pins together across interrupted attempts.
                 entry["complete"] = False
-                if entry.get("reviewedHead") != pr["head_sha"]:
-                    entry["outcome"] = review
-                elif published:
-                    entry["liveStatus"] = live
             changes.append({"key": key, "complete": entry["complete"], "review": review,
                             "publication": publication, "live": live, "fresh": fresh})
         state["updatedAt"] = stamp()
@@ -275,7 +306,7 @@ def main(argv=None):
                               "selected": [f"{c['key']} {c['kind']}" for c in result["selected"]],
                               "skipped": {s["key"]: s["reason"] for s in result["skipped"]},
                               "warnings": result["warnings"][:5]}))
-            return 0 if result["selected"] else NOTHING_NEW
+            return 0 if result["selected"] else NOTHING_NEW if result["searchComplete"] else 2
         if args.command == "record":
             changes = record(args.results)
             print(json.dumps({"recorded": len(changes), "complete": sum(c["complete"] for c in changes),

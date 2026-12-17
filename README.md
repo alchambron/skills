@@ -40,6 +40,10 @@ The bundled scenarios work offline. To keep personal examples across upgrades, s
 
 ## Install or update review-all
 
+Version 1.6.0 adds revision checks through reuse and resume, interactive acceptance recovery, a [coordinator CLI](git-and-review-workflow/review-all/references/coordinator.md), invocation-level token estimates and an [offline evaluation guide](git-and-review-workflow/review-all/references/evaluation.md). Existing history stays readable. Missing evidence or unverifiable legacy selections require fresh work. [review-queue](git-and-review-workflow/review-queue/SKILL.md) 1.9.0 can deliver an outstanding decision without a review worker. Either upgrade order works within the declared version ranges. Older compatible combinations use ordinary dispatch.
+
+Back up complete folders and compare local policy changes before replacement. Preserve the Air’s shared exclusion file and queue guards. Stage both folders together in a temporary skills root first. To roll back, drain owned work and restore the saved folders together, retaining current ledgers, publication receipts and reservations. Reconcile unfinished work before retrying.
+
 Install the complete folders below into your agent's personal skills directory (`~/.codex/skills` for Codex or `~/.claude/skills` for Claude Code). Refresh the whole installed folder when updating, including scripts, references and assets; copying only `SKILL.md` leaves the runner and report generator behind. Keep a backup of any local customizations. Start a new agent session after updating and confirm it loads the intended `review-all/SKILL.md`, rather than an older project or plugin copy.
 
 | Repository folder | Installed folder |
