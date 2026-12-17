@@ -103,11 +103,13 @@ class HistoryTests(unittest.TestCase):
         return self.select(api)
 
     def test_documentation_only_delta_carries_the_earlier_outcome(self):
-        result = self.moved({"status": "ahead", "files": [{"filename": "docs/feature-map/index.json"},
-                                                          {"filename": "README.md"}]})
+        result = self.moved({"status": "ahead", "behind_by": 0, "ahead_by": 1, "total_commits": 1,
+                             "base_commit": {"sha": HEAD}, "merge_base_commit": {"sha": HEAD},
+                             "commits": [{"sha": NEW_HEAD}],
+                             "files": [{"status": "modified", "filename": "README.md", "patch": "change"}]})
         basis = result["selected"][0]["basis"]
         self.assertEqual((basis["mode"], basis["fromHead"], basis["previousRun"]), ("carry", HEAD, "/runs/earlier"))
-        self.assertEqual(basis["changedFiles"], ["docs/feature-map/index.json", "README.md"])
+        self.assertEqual(basis["changedFiles"], ["README.md"])
 
     def test_code_rebase_failed_compare_or_unfinished_history_stay_incremental(self):
         cases = [({"status": "ahead", "files": [{"filename": "docs/a.md"}, {"filename": "src/app.ts"}]}, True),
@@ -226,7 +228,9 @@ class SelectionCollectionTests(unittest.TestCase):
     def test_collector_uses_selection_without_search_and_keeps_basis(self):
         with tempfile.TemporaryDirectory() as temporary:
             api = FakeGitHub([])
-            selection = {"selected": [{"key": "EnerZam/JouleMV#10", "repository": "EnerZam/JouleMV", "number": 10,
+            api.responses["repos/EnerZam/JouleMV/pulls/10"] = pull()
+            selection = {"login": "reviewer", "host": api.host, "searchComplete": True,
+                         "selected": [{"base": BASE, "head": HEAD, "key": "EnerZam/JouleMV#10", "repository": "EnerZam/JouleMV", "number": 10,
                                        "url": "https://github.com/EnerZam/JouleMV/pull/10", "kind": "moved",
                                        "basis": {"mode": "incremental", "fromHead": HEAD}}]}
             snapshot, _ = collector.collect(api, Path(temporary) / "run", selection=selection)

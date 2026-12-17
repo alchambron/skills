@@ -14,7 +14,7 @@ import tempfile
 from urllib.parse import urlsplit
 
 from collect_reviews import CollectionError, GitHub, repository_parts
-from render_results import cleanup_status, publication_link_matches_pr, validate
+from render_results import cleanup_status, publication_link_matches_pr, validate, validate_reuse
 
 SHA = re.compile(r"[0-9a-fA-F]{40}")
 SECTIONS = ("review", "publication", "live", "scenario", "coverage_gaps", "cleanup")
@@ -100,7 +100,10 @@ def initialize(snapshot_path, output):
             pr["repository"], pr["number"] = match[1], int(match[2])
         repository_parts(pr["repository"])
         pr["title"] = pr["title"] or "Unavailable PR title"
-        for key in ("project_type", "project_label", "runtime_provenance", "review_basis", "review_history", "review_rounds"):
+        pr["pr_state"] = candidate.get("state")
+        pr["github_updated_at"] = candidate.get("updated_at")
+        for key in ("selection", "draft", "comparison", "reselection_required", "acceptance_only",
+                    "project_type", "project_label", "runtime_provenance", "review_basis", "review_history", "review_rounds"):
             if key in candidate:
                 pr[key] = copy.deepcopy(candidate[key])
         pr["coverage_gaps"] = list(candidate.get("coverage", {}).get("warnings", []))
@@ -109,6 +112,21 @@ def initialize(snapshot_path, output):
         if candidate.get("draft") or candidate.get("collection_status") == "failed":
             pr["review"]["status"] = "blocked"
             pr["coverage_gaps"].append("Draft or unavailable collection; inspect snapshot before reviewing")
+        elif pr.get("acceptance_only"):
+            try:
+                if (pr["selection"] != selection_for(data, pr) or pr["pr_state"] != "open"
+                        or pr.get("draft") is not False or pr["review_request"]["status"] != "not_requested"):
+                    raise ValueError("Acceptance scope changed")
+                source = trusted_retry(pr["selection"], pr["review_basis"])
+                for section in ("review", "publication", "scenarios", "live"):
+                    pr[section] = copy.deepcopy(source[section])
+                if pr["publication"]["status"] in ("verified", "reused"):
+                    pr["publication"].update(status="reused", new_reviews=0)
+                pr["coverage_gaps"].extend(source.get("coverage_gaps", []))
+            except (ValueError, KeyError, OSError, TypeError, AttributeError) as exc:
+                pr["review"]["status"] = "blocked"
+                pr["reselection_required"] = f"Unverified acceptance retry: {exc}"
+                pr["coverage_gaps"].append(pr["reselection_required"])
         # Collection-time current SHAs do not attest to a final refresh after review.
         data["prs"].append(pr)
     with locked(output) as path:
@@ -122,6 +140,11 @@ def _upsert_scenario(pr, payload):
     if not isinstance(payload, dict) or not payload.get("id"):
         raise ValueError("Scenario requires a stable id")
     existing = next((i for i, item in enumerate(pr["scenarios"]) if item["id"] == payload["id"]), None)
+    if pr.get("acceptance_only"):
+        if existing is None or pr["scenarios"][existing]["status"] not in ("blocked", "partial"):
+            if existing is not None and all(pr["scenarios"][existing].get(k) == v for k, v in payload.items()):
+                return
+            raise ValueError("Retry limited to unfinished saved scenarios")
     if existing is None:
         pr["scenarios"].append(copy.deepcopy(payload))
     else:
@@ -141,6 +164,10 @@ def _apply_section(pr, base_sha, head_sha, section, payload):
         return
     if (pr.get("base_sha"), pr.get("head_sha")) != (base_sha, head_sha):
         raise ValueError("PR/revision mismatch; refresh and review the intended pins before recording")
+    if pr.get("reselection_required"):
+        raise ValueError(pr["reselection_required"])
+    if pr.get("acceptance_only") and section in ("review", "publication"):
+        raise ValueError("History retry permits acceptance only")
     if section == "scenario":
         _upsert_scenario(pr, payload)
     elif section == "scenarios":
@@ -236,6 +263,8 @@ def summarize_ledger(path):
             "scenarios": counts,
             "review_request": (pr.get("review_request") or {}).get("status"),
             "prior_changes_requested": (pr.get("review_history") or {}).get("prior_changes_requested_count", 0),
+            "acceptance_only": pr.get("acceptance_only", False),
+            "reselection_required": pr.get("reselection_required"),
             "pending_cleanup": len(pr.get("pending_cleanup", [])),
         })
     return {"prs": rows, "pr_count": len(rows), "collected_at": data.get("collected_at"), "resumed_at": data.get("resumed_at")}
@@ -287,16 +316,21 @@ def invalidate(pr, current):
     if pins == (pr.get("base_sha"), pr.get("head_sha")):
         return
     old = {key: copy.deepcopy(pr.get(key)) for key in
-           ("base_sha", "head_sha", "review", "publication", "live", "scenarios", "coverage_gaps", "runtime_provenance")}
+           ("base_sha", "head_sha", "review", "publication", "live", "scenarios", "coverage_gaps",
+            "runtime_provenance", "selection", "comparison", "review_basis", "acceptance_only", "review_request")}
     old["archived_at"] = now()
     pr.setdefault("revision_history", []).append(old)
     live = old.get("live") or {}
     if (live.get("runtime_commit") or live.get("environment") or live.get("cleanup")) and cleanup_status(live) == "pending":
         pr.setdefault("pending_cleanup", []).append({"base_sha": old["base_sha"], "head_sha": old["head_sha"], "live": live})
-    pr.pop("runtime_provenance", None)
+    for field in ("runtime_provenance", "selection", "comparison", "review_basis", "acceptance_only", "decision_updated_at",
+                  "review_history", "review_rounds"):
+        pr.pop(field, None)
+    pr["reselection_required"] = "Revision changed; reselect or replan before continuing"
     pr["base_sha"], pr["head_sha"] = pins
     blank_stages(pr)
     pr["coverage_gaps"] = ["Revision changed; prior outcomes are archived and require revalidation"]
+    pr["coverage_gaps"].append(pr["reselection_required"])
     if pr.get("pending_cleanup"):
         pr["coverage_gaps"].append("Previous runtime cleanup remains outstanding; see pending_cleanup receipts")
 
@@ -350,6 +384,11 @@ def resume(path, api=None, host=None):
                 parsed = urlsplit(pr["url"])
                 if parsed.scheme != "https" or parsed.hostname != selected_host or parsed.username or parsed.password or parsed.port not in (None, 443) or parsed.path.rstrip("/") != f"/{pr['repository']}/pull/{pr['number']}":
                     raise CollectionError("Ledger PR URL does not match its identity and selected GitHub host")
+                if pr.get("selection"):
+                    account = api.get("user")
+                    if (selected_host != data.get("host", "github.com") or not isinstance(account, dict)
+                            or account.get("login") != data["login"]):
+                        raise CollectionError("Selected account changed; reselect or replan")
                 current = require_pr(api, pr)
                 invalidate(pr, current)
                 try:
@@ -364,12 +403,27 @@ def resume(path, api=None, host=None):
                 pr["current_head_sha"] = final["head"]["sha"]
                 pr["refreshed_at"] = now()
                 pr["pr_state"] = final["state"]
+                pr["draft"] = final.get("draft")
+                # Refresh is not a review of the new discussion.
+                pr["current_github_updated_at"] = final.get("updated_at")
                 review_request(pr, data.get("login"), [user.get("login") for user in final["requested_reviewers"]]
                                if isinstance(final.get("requested_reviewers"), list) else None)
-                if final["state"] != "open":
+                if pr.get("selection") and (final.get("draft") is not False or final["state"] != "open"
+                        or (pr.get("acceptance_only") and pr["review_request"]["status"] != "not_requested")):
+                    pr["reselection_required"] = "PR eligibility changed; reselect or replan"
+                    if pr["reselection_required"] not in pr["coverage_gaps"]:
+                        pr["coverage_gaps"].append(pr["reselection_required"])
+                if pr.get("decision_updated_at") and (pr["review_request"]["status"] != "requested"
+                        or any(item.get("updated_at") != pr["decision_updated_at"] for item in (current, final))):
+                    pr["reselection_required"] = "Request or discussion changed during decision reuse; reselect or replan"
+                    if pr["reselection_required"] not in pr["coverage_gaps"]:
+                        pr["coverage_gaps"].append(pr["reselection_required"])
+                    pr["review"]["status"] = "blocked"
+                if final["state"] != "open" or final.get("draft"):
                     pr["review"] = {**pr["review"], "status": "blocked"}
-                    if "PR is closed; no further review publication" not in pr["coverage_gaps"]:
-                        pr["coverage_gaps"].append("PR is closed; no further review publication")
+                    message = ("PR is draft" if final.get("draft") else "PR is closed") + "; no further review publication"
+                    if message not in pr["coverage_gaps"]:
+                        pr["coverage_gaps"].append(message)
             except (CollectionError, ValueError, TypeError) as exc:
                 pr["resume_error"] = str(exc)
                 if pr.get("publication", {}).get("status") in ("verified", "reused"):
@@ -384,16 +438,93 @@ def resume(path, api=None, host=None):
 REVISION_GAPS = ("Revision changed; prior outcomes are archived and require revalidation",)
 
 
-def previous_outcome(previous, pr, from_head):
-    """The earlier run's outcome for this PR at from_head, current or archived."""
-    match = next((item for item in previous["prs"]
-                  if (item["repository"], item["number"]) == (pr["repository"], pr["number"])), None)
-    if match is None:
-        return None
-    if match.get("head_sha") == from_head:
-        return match
-    return next((item for item in reversed(match.get("revision_history", []))
-                 if item.get("head_sha") == from_head), None)
+def selection_for(data, pr):
+    return {"host": data.get("host", "github.com"), "login": data["login"], "repository": pr["repository"],
+            "number": pr["number"], "base": pr["base_sha"], "head": pr["head_sha"]}
+
+
+def prior_result(selection, basis):
+    """Only a current, fresh outcome at the exact earlier pair can be a source."""
+    directory = basis.get("previousRun")
+    if not directory or not Path(directory).is_absolute() or basis.get("fromBase") != selection["base"]:
+        raise ValueError("Missing source run or changed base")
+    path = Path(directory) / "results.json"
+    data = read(path)
+    source = next((item for item in data["prs"] if item["repository"] == selection["repository"]
+                   and item["number"] == selection["number"]), None)
+    expected = {**selection, "head": basis.get("fromHead")}
+    if (source is None or selection_for(data, source) != expected
+            or source["url"] != f"https://{selection['host']}/{selection['repository']}/pull/{selection['number']}"
+            or source.get("current_head_sha") != expected["head"] or source.get("current_base_sha") != expected["base"]
+            or source.get("review", {}).get("status") not in ("clean", "issues") or source.get("resume_error")
+            or source.get("reselection_required") or source.get("pending_cleanup")
+            or source.get("pr_state", "open") != "open" or source.get("draft")):
+        raise ValueError("no finished review for this identity and revision")
+    return path, data, source
+
+
+def trusted_retry(selection, basis):
+    """A selection points to history. It cannot grant a live retry on its own."""
+    import history
+    key = history.key_of(selection["repository"], selection["number"])
+    entry = history.read_state(history.state_dir())["prs"].get(key)
+    if (not history.unfinished(entry) or basis.get("mode") != "retry" or basis.get("stage") != "live"
+            or basis.get("historyBacked") is not True or entry.get("runDir") != basis.get("previousRun")
+            or entry.get("host", "github.com") != selection["host"] or entry.get("login", selection["login"]) != selection["login"]
+            or entry.get("reviewedBase") != selection["base"] or entry.get("reviewedHead") != selection["head"]
+            or basis.get("fromHead") != selection["head"]):
+        raise ValueError("No matching unfinished acceptance in history")
+    path, _, source = prior_result(selection, basis)
+    review, publication, live, _, published = history.summarize(source)
+    runtime = source["live"]
+    if live in history.DONE_LIVE:
+        raise ValueError("Prior completion unverified; reconcile missing evidence or outstanding cleanup")
+    if (not published or live not in ("pending", "blocked")
+            or (review, publication, live) != (entry.get("outcome"), entry.get("publication"), entry.get("liveStatus"))
+            or (review == "issues" and (publication not in ("verified", "reused")
+                or not (source["publication"].get("review_url") or source["publication"].get("reused_threads"))))
+            or (review == "clean" and source["publication"]["status"] != "not_required")
+            or ((runtime.get("environment") or runtime.get("runtime_commit") or runtime.get("cleanup"))
+                and cleanup_status(runtime) == "pending")):
+        raise ValueError("Prior ledger does not prove unfinished acceptance with settled publication and cleanup")
+    if not any(case["status"] in ("blocked", "partial") for case in source["scenarios"]):
+        raise ValueError("No saved unfinished scenarios. Reconcile the prior acceptance plan")
+    for case in source["scenarios"]:
+        for field in ("script", "result"):
+            if isinstance(case.get(field), str) and case[field]:
+                case[field] = str((path.parent / case[field]).resolve())
+        case["screenshots"] = [str((path.parent / p).resolve()) for p in case.get("screenshots", [])]
+        for export in case.get("exports", []):
+            export["path"] = str((path.parent / export["path"]).resolve())
+    return source
+
+
+def reuse_source(data, pr):
+    from history import documentation_only
+    selection = selection_for(data, pr)
+    basis = pr["review_basis"]
+    if (pr.get("selection") != selection or pr.get("review_request", {}).get("status") != "requested"
+            or pr.get("pr_state") != "open" or pr.get("draft") is not False or pr.get("reselection_required")
+            or pr.get("resume_error") or pr.get("pending_cleanup")
+            or pr["url"] != f"https://{selection['host']}/{pr['repository']}/pull/{pr['number']}"):
+        raise ValueError("Selected pins or current direct request unverified")
+    path, previous, source = prior_result(selection, basis)
+    if basis["mode"] == "decision":
+        prior = source.get("github_updated_at") or previous["collected_at"]
+        if (basis["fromHead"] != pr["head_sha"] or not pr.get("github_updated_at")
+                or source["publication"]["status"] == "verified"
+                or dt.datetime.fromisoformat(pr["github_updated_at"].replace("Z", "+00:00"))
+                > dt.datetime.fromisoformat(prior.replace("Z", "+00:00"))):
+            raise ValueError("Revision or discussion changed; review before deciding")
+    elif basis["mode"] == "carry":
+        files = basis.get("changedFiles")
+        if (basis["fromHead"] == pr["head_sha"] or not documentation_only(files, pr["repository"])
+                or pr.get("comparison") != {"fromHead": basis["fromHead"], "head": pr["head_sha"], "paths": files}):
+            raise ValueError("No verified documentation-only comparison for this revision")
+    else:
+        raise ValueError("Ineligible reuse mode")
+    validate_reuse(path, source)
+    return path, source
 
 
 def carry(path):
@@ -409,21 +540,14 @@ def carry(path):
             if pr["review"]["status"] != "pending" or pr["scenarios"]:
                 skipped.append({"pr": label, "reason": "stages already recorded in this run"})
                 continue
-            source_path = Path(basis.get("previousRun") or "") / "results.json"
             try:
-                source = previous_outcome(read(source_path), pr, basis.get("fromHead"))
-            except (OSError, ValueError, KeyError, TypeError) as exc:
-                skipped.append({"pr": label, "reason": f"{source_path}: {exc}"})
+                source_path, source = reuse_source(data, pr)
+            except (OSError, ValueError, KeyError, TypeError, AttributeError) as exc:
+                skipped.append({"pr": label, "reason": str(exc)})
                 continue
-            if source is None or source.get("review", {}).get("status") not in ("clean", "issues"):
-                skipped.append({"pr": label, "reason": f"no finished review at {basis.get('fromHead')} in {source_path}"})
-                continue
-            decision = basis.get("mode") == "decision"
-            if decision and (source.get("base_sha") != pr["base_sha"] or source.get("head_sha") != pr["head_sha"]
-                             or source.get("live", {}).get("status") not in ("complete", "not_required")
-                             or source.get("publication", {}).get("status") not in ("verified", "reused", "not_required", "not_requested")):
-                skipped.append({"pr": label, "reason": "decision reuse requires completed evidence at the exact base and head"})
-                continue
+            decision = basis["mode"] == "decision"
+            if decision:
+                pr["decision_updated_at"] = pr["github_updated_at"]
             files = basis.get("changedFiles", [])
             origin = {"run": str(source_path.parent), "head_sha": basis["fromHead"], "base_sha": source.get("base_sha"),
                       "changed_files": files}
@@ -508,7 +632,7 @@ def main(argv=None):
                           args.section, json.loads(args.data.read_text(encoding="utf-8")))
         else:
             data = resume(args.input, host=args.host)
-        failures = sum(bool(pr.get("resume_error")) or pr.get("publication", {}).get("status") == "failed" for pr in data["prs"])
+        failures = sum(bool(pr.get("resume_error") or pr.get("reselection_required")) or pr.get("publication", {}).get("status") == "failed" for pr in data["prs"])
         print(json.dumps({"prs": len(data["prs"]), "unresolved": failures, "command": args.command}))
         return 2 if args.command == "resume" and failures else 0
     except (OSError, ValueError, KeyError, TypeError, CollectionError) as exc:

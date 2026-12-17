@@ -79,6 +79,23 @@ class QueueDigestTests(unittest.TestCase):
             self.assertIn('/run/report/summary.md', markdown)
             self.assertLess(markdown.index(f'{JOULE}#2 review blocked'), markdown.index('## Recorded results'))
 
+    def test_reused_findings_preserve_source_and_original_tested_head(self):
+        state = {'jobs': {'decision': recorded(
+            19, '2026-11-19T06:45:00+00:00', verdict='issues', publication='reused',
+            live='complete', reused_from='/prior', tested_head='c' * 40,
+        )}}
+        with TemporaryDirectory() as directory:
+            for _ in range(2):
+                target = export(Path(directory), state, DAY)
+                row, = json.loads(target.read_text())['reviews']
+                self.assertEqual('/prior', row['reused_from'])
+                self.assertEqual('c' * 40, row['tested_head'])
+                md = target.with_suffix('.md').read_text()
+                self.assertIn('prior findings reused, needs Alexis decision', md)
+                self.assertNotIn('changes requested', md)
+                self.assertIn('/prior', md)
+                self.assertIn('c' * 40, md)
+
     def test_export_preserves_active_reservations_dedupes_skips_and_replaces_stale_files(self):
         state = {
             'jobs': {'running': {'repository': FRONT, 'number': 132, 'pr_key': f'{FRONT}#132',

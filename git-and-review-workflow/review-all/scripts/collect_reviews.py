@@ -283,6 +283,17 @@ def summarize_review_history(reviews, threads, login):
     }
 
 
+def verify_selection(selection, pr, record, host, login):
+    expected = {"host": host, "login": login, "repository": record["repository"], "number": record["number"],
+                "base": pr["base"]["sha"], "head": pr["head"]["sha"]}
+    url = f"https://{host}/{record['repository']}/pull/{record['number']}"
+    if (selection != expected or pr.get("html_url") != url or pr.get("number", record["number"]) != record["number"]
+            or (pr["base"].get("repo") or {}).get("full_name") != record["repository"]):
+        raise CollectionError("Selected identity or revision changed or unavailable; reselect or replan")
+    if pr.get("state") != "open" or pr.get("draft") is not False:
+        raise CollectionError("Selected PR closed, draft or unavailable; reselect or replan")
+
+
 def collect_pr(api, hit, login, output):
     owner, repository, number = candidate_identity(hit, api.host)
     endpoint = f"repos/{owner}/{repository}/pulls/{number}"
@@ -294,6 +305,9 @@ def collect_pr(api, hit, login, output):
               "draft": None, "artifact_dir": str(directory),
               "coverage": {"complete": False, "warnings": [], "artifacts": {}}}
     record.update(project_profile(record["repository"]))
+    selected = hit.get("selection")
+    if selected:
+        record["selection"] = selected
     coverage = record["coverage"]
     warnings = coverage["warnings"]
     try:
@@ -311,14 +325,35 @@ def collect_pr(api, hit, login, output):
             record[f"{side}_repository"] = (pr[side].get("repo") or {}).get("full_name")
             if not SHA.fullmatch(record[f"{side}_sha"] or ""):
                 raise CollectionError("PR metadata has invalid commit SHA")
+        if selected:
+            verify_selection(selected, pr, record, api.host, login)
         requested = get_reviewers(api, endpoint + "/requested_reviewers", directory / "requested-reviewers.json")
         record["requested_reviewers"] = [user.get("login") for user in requested["users"]]
         record["requested_teams"] = [team.get("slug") for team in requested["teams"]]
-        if pr.get("state") != "open" or login.casefold() not in {user.casefold() for user in record["requested_reviewers"] if isinstance(user, str)}:
+        direct = login.casefold() in {u.casefold() for u in record["requested_reviewers"] if isinstance(u, str)}
+        if selected and hit["basis"].get("historyBacked"):
+            if direct or not hit.get("interactive"):
+                raise CollectionError("Interactive retry scope changed; reselect or replan")
+            # Import lazily because the ledger also uses this module's read-only client.
+            from ledger import trusted_retry
+            try:
+                trusted_retry(selected, hit["basis"])
+            except (ValueError, OSError, KeyError, TypeError, AttributeError) as exc:
+                raise CollectionError(f"Unverified acceptance retry: {exc}") from exc
+            record["acceptance_only"] = True
+        elif pr.get("state") != "open" or not direct:
             record["excluded"] = "PR is closed or authenticated user's direct review request is no longer current"
             return record, False
         coverage["artifacts"]["pull-request"] = {"complete": True}
         coverage["artifacts"]["requested-reviewers"] = {"complete": True}
+        if selected and hit["basis"].get("mode") == "carry":
+            from history import changed_paths, documentation_only
+            basis = hit["basis"]
+            paths = changed_paths(api, record["repository"], basis.get("fromHead"), selected["head"])
+            if (not documentation_only(paths, record["repository"]) or basis.get("changedFiles") != paths
+                    or basis.get("fromBase") != selected["base"]):
+                raise CollectionError("Documentation comparison incomplete or changed; reselect for review")
+            record["comparison"] = {"fromHead": basis["fromHead"], "head": selected["head"], "paths": paths}
         if record["draft"]:
             record["review_eligibility"] = "blocked_draft"
         else:
@@ -359,11 +394,21 @@ def collect_pr(api, hit, login, output):
         record["current_head_sha"] = (final_pr.get("head") or {}).get("sha")
         record["current_base_sha"] = (final_pr.get("base") or {}).get("sha")
         coverage["revision_stable"] = record["head_sha"] == record["current_head_sha"] and record["base_sha"] == record["current_base_sha"]
+        if selected:
+            verify_selection(selected, final_pr, record, api.host, login)
+            final_reviewers = final_pr.get("requested_reviewers")
+            if not isinstance(final_reviewers, list) or direct != any(
+                    user["login"].casefold() == login.casefold() for user in final_reviewers):
+                raise CollectionError("Direct request changed or unavailable; reselect or replan")
+            if record["updated_at"] != final_pr.get("updated_at"):
+                raise CollectionError("PR activity changed during collection; refresh the discussion")
         if not coverage["revision_stable"]:
             warnings.append("PR base/head changed during collection; recollect before reviewing/publishing")
         coverage["complete"] = all(part["complete"] for part in coverage["artifacts"].values()) and not missing and coverage["revision_stable"]
         record["collection_status"] = "complete" if coverage["complete"] else "partial"
     except (CollectionError, KeyError, TypeError, AttributeError) as exc:
+        if selected:
+            record["reselection_required"] = "Selected PR could not be verified; reselect or replan"
         record["collection_status"] = "failed"
         warnings.append(str(exc) if isinstance(exc, CollectionError) else "Malformed PR context metadata")
     save_json(directory / "context.json", record)
@@ -380,7 +425,16 @@ def selection_hits(selection, host):
         url = item.get("url") or f"https://{host}/{item['repository']}/pull/{number}"
         hits.append({"html_url": url, "title": item.get("title") or "",
                      "pull_request": {"url": f"{api_root}/repos/{item['repository']}/pulls/{number}"}})
-        basis[(item["repository"], number)] = {**item.get("basis", {}), "kind": item.get("kind")}
+        key = (item["repository"], number)
+        if key in basis or number < 1:
+            raise CollectionError(f"Duplicate or invalid selection: {key}")
+        basis[key] = {**item.get("basis", {}), "kind": item.get("kind")}
+        # Legacy queue selections were github.com-only. Interactive selections must pin the host.
+        legacy_host = "github.com" if "previous_attempt" in item else None
+        pins = {"host": selection.get("host", legacy_host), "login": selection.get("login"),
+                "repository": key[0], "number": number, "base": item.get("base"), "head": item.get("head")}
+        hits[-1].update(selection=pins, basis=basis[key], interactive=selection.get("authority") == "interactive"
+                        and "previous_attempt" not in item and "review_rounds" not in item)
     return hits, basis
 
 
@@ -404,10 +458,18 @@ def collect(api, output, repositories=(), selection=None):
         rounds_by_pr = {}
         if selection is not None:
             hits, basis = selection_hits(selection, api.host)
+            excluded_keys = {item["key"].casefold() for item in selection.get("skipped", []) if item.get("key")}
             for item in selection.get("selected", []):
                 if isinstance(item, dict) and isinstance(item.get("review_rounds"), dict):
                     rounds_by_pr[(item["repository"], int(item["number"]))] = copy.deepcopy(item["review_rounds"])
-            search_complete = True
+            search_complete = selection.get("searchComplete") is True
+            summary = snapshot["collection"]
+            summary["warnings"].extend(selection.get("warnings", []))
+            summary["dispositions"] = copy.deepcopy(selection.get("skipped", []))
+            for skipped in summary["dispositions"]:
+                summary["warnings"].append(f"{skipped.get('key')}: {skipped.get('reason')}")
+            if not search_complete:
+                summary["warnings"].append("Selection search incomplete; verify outstanding work")
         else:
             hits, queries, search_complete = search_requests(api, login, repositories, output)
             snapshot["collection"]["queries"] = queries
@@ -416,9 +478,21 @@ def collect(api, output, repositories=(), selection=None):
         save_json(target, snapshot)
         for hit in hits:
             try:
-                record, included = collect_pr(api, hit, login, output)
+                pins = hit.get("selection")
+                if pins and f"{pins['repository']}#{pins['number']}".casefold() in excluded_keys:
+                    record, included = {**pins, "excluded": "also excluded in selection"}, False
+                elif pins and repositories and pins["repository"].casefold() not in {repo.casefold() for repo in repositories}:
+                    record, included = {**pins, "excluded": "outside explicit repository scope"}, False
+                else:
+                    record, included = collect_pr(api, hit, login, output)
                 key = (record.get("repository"), record.get("number"))
-                if key in basis:
+                if selection is not None and not included:
+                    reason = record["excluded"]
+                    label = f"{key[0]}#{key[1]}"
+                    snapshot["collection"]["warnings"].append(f"{label}: {reason}")
+                    snapshot["collection"]["dispositions"].append({"key": label, "reason": reason})
+                    search_complete = False
+                if key in basis and included and not record.get("reselection_required"):
                     record["review_basis"] = basis[key]
                 if key in rounds_by_pr:
                     record["review_rounds"] = rounds_by_pr[key]
@@ -427,9 +501,16 @@ def collect(api, output, repositories=(), selection=None):
                 snapshot["prs"].append({"url": hit.get("html_url"), "title": hit.get("title"),
                                         "collection_status": "failed", "coverage": {"complete": False, "warnings": [str(exc)]}})
             save_json(target, snapshot)
+        snapshot["collection"]["selection_complete"] = search_complete
         snapshot["collection"]["complete"] = search_complete and all(pr["coverage"]["complete"] for pr in snapshot["prs"])
-    except CollectionError as exc:
+    except (CollectionError, ValueError, TypeError, KeyError, AttributeError) as exc:
         snapshot["collection"]["warnings"].append(str(exc))
+        if isinstance(selection, dict) and isinstance(selection.get("selected"), list):
+            for item in selection["selected"]:
+                if not isinstance(item, dict):
+                    continue
+                label = f"{item.get('repository')}#{item.get('number')}"
+                snapshot["collection"]["warnings"].append(f"{label}: collection interrupted, verify before continuing")
     finally:
         save_json(target, snapshot)
     return snapshot, target

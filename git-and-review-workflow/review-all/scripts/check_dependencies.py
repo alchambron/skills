@@ -73,6 +73,11 @@ def check(roots=None, skill_dir=None):
     except (OSError, UnicodeError, ValueError, TypeError, KeyError):
         own.update(status="update_required", reason="VERSION or requirements.json is missing or invalid; update the complete review-all folder")
         return {"ok": False, "status": "installation_required", "skill": own, "dependencies": []}
+    for resource in ("scripts/coordinator.py", "scripts/ledger.py", "scripts/render_results.py",
+                     "scripts/collect_reviews.py", "scripts/history.py", "assets/report.html"):
+        if not (skill_dir / resource).is_file():
+            own.update(status="update_required", reason=f"Missing {resource}. Update the complete review-all folder")
+            return {"ok": False, "status": "installation_required", "skill": own, "dependencies": []}
     roots = installation_roots(roots)
     dependencies = []
     for name, folders, source, resources in DEPENDENCIES:

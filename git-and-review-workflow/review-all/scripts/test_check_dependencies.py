@@ -121,6 +121,9 @@ class DependencyTests(unittest.TestCase):
         requirements = json.loads(baseline.read_text())
         requirements["requires"]["code-review"]["minimum"] = "1.2.0"
         (own / "requirements.json").write_text(json.dumps(requirements))
+        self.assertIn("coordinator.py", guard.check(skill_dir=own)["skill"]["reason"])
+        for folder in ("scripts", "assets"):
+            (own / folder).symlink_to(baseline.parent / folder, target_is_directory=True)
         result = guard.check(skill_dir=own)
         self.assertFalse(result["ok"])
         self.assertEqual(result["dependencies"][0]["required_version"], ">=1.2.0, <2.0.0")

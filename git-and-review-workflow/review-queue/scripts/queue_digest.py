@@ -43,7 +43,10 @@ def review_result(token, job, result):
     path = result.get('html_path')
     ping_alexis = bool(result.get('ping_alexis'))
     if outcome == 'completed' and path:
-        if ping_alexis:
+        if (result.get('verdict') == 'issues' and result.get('publication') != 'verified'
+                and (result.get('reused_from') or (result.get('publication') == 'reused' and not ping_alexis))):
+            ping = f'{key} prior findings reused, needs Alexis decision'
+        elif ping_alexis:
             if result.get('publication') == 'reused':
                 ping = f'{key} re-requested at reviewed head, needs Alexis decision'
             else:
@@ -75,6 +78,8 @@ def review_result(token, job, result):
         'reason': result.get('reason'),
         'live': result.get('live'),
         'publication': result.get('publication'),
+        'reused_from': result.get('reused_from'),
+        'tested_head': result.get('tested_head'),
         'thread': job['thread'],
         'run_dir': job['run_dir'],
     }
@@ -209,6 +214,8 @@ def render_markdown(data):
                      f" · {one_line(row['outcome'])} · verdict {one_line(row['verdict'])}")
         for label, value, formatter in (('Runtime', row.get('live'), one_line),
                                         ('Publication', row.get('publication'), one_line),
+                                        ('Evidence source', row.get('reused_from'), safe_path),
+                                        ('Tested head', row.get('tested_head'), one_line),
                                         ('Review', row.get('review_url'), safe_url),
                                         ('Report', row.get('html_path'), safe_path),
                                         ('Summary', row.get('summary_path'), safe_path),

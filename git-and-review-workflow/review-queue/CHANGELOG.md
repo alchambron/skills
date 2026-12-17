@@ -1,5 +1,12 @@
 # Changelog
 
+## 1.9.0
+
+- Added guarded coordinator dispatch for unchanged decisions with review-all 1.6.0. A valid decision uses one static reservation and no review worker, runtime or publisher. Compatible older installations keep the guarded worker path.
+- Recheck both ledgers and the rendered reports before skipping a previously notified decision. The private digest identifies prior findings, the evidence source and the original tested revision.
+- Honor local `skip-prs.json` during planning, claim, guard, decision and live admission. Require the Air’s shared policy at its production state path. Isolated roots can still omit the file.
+- Defer acceptance setup until a clean review, saved scenarios and a fresh guard. A focused static reproduction still requires the live slot when it needs a runtime.
+
 ## 1.8.0
 
 - Replaced the automated round limit with a review loop score based on repeated findings, unresolved threads, and whether the PR head moved. Scores above 75% ask Alexis to review directly. Unpublished escalations supply no round evidence.

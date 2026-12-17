@@ -35,6 +35,10 @@ Counts describe display outcomes: a recorded pass with incomplete evidence becom
 
 Store actual observations, source limits, and cleanup receipts. Never put passwords, tokens, environment-file contents, or unredacted credential-bearing logs in this ledger.
 
+## Revision and completion checks
+
+The optional `selection` binds host, login, repository, number, base and head. Carry requires a verified comparison. A cleared-request `acceptance_only` retry restores trusted outcomes without authority to post. Respect `reselection_required` and report collection warnings even for empty batches. Preserve source evidence paths and the original tested revision. Missing files, incomplete observations and outstanding cleanup prevent automatic reuse. Reused evidence never counts as new execution. Follow [coordinator operations](coordinator.md) for runtime eligibility and final history reconciliation.
+
 ## Checkpoint and resume
 
 Use the helper's `--help` for current options. Initialize once from the selected snapshot:

@@ -1,5 +1,12 @@
 # Changelog
 
+## 1.6.0
+
+- Check the selected account, repository and both revisions throughout collection, reuse and recovery. Keep unfinished interactive acceptance visible after a request clears.
+- Share a pinned input index, gate runtime setup on a saved plan and refresh evidence before recording history. Reuse unchanged decisions without review or runtime children.
+- Account for individual invocations and overlapping jobs. Label partial measurements. Add offline benchmark cases and paired scoring.
+- Retain existing command formats and the five companion ranges. Recollect older selections that cannot prove the selected revisions.
+
 ## 1.5.1
 
 - Updated the review-queue companion documentation for its score-based loop check.
