@@ -54,6 +54,7 @@ Use these scenarios as leads. Choose cases that exercise the current diff within
 
 ## ui Interaction and layout
 
+- When a table infers controls from data, repeat the same action with a valid first row and with a leading placeholder. Keep a distinct valid row later. Check which control appears and what it matches. For example, with ISO dates and a 12-hour clock, a later raw time of `13:05` displays as `01:05 PM`. In a text filter, type `01:05 PM` and verify the matching row stays visible, unrelated rows disappear and clearing restores the original set. If a date picker appears, select the day and verify membership. Compare the results even when both versions choose the same control.
 - Check long localized chart labels and focused range handles at the affected width. Keep titles, dates and times readable. Use distinct IDs with identical names to check selection.
 - Open a nested picker or mobile panel using the keyboard. Check focus, Escape, the parent draft and restored focus. Check reduced motion if animation changed.
 
